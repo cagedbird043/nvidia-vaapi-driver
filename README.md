@@ -10,7 +10,8 @@
 |---|---|
 | 解码 | H.264；HEVC（Main / Main10 / Main12 / Main444 / Main444_10 / Main444_12）；VP9 Profile 0 / 2；AV1 Profile 0（8 / 10-bit）；MPEG-2；MPEG-4 Part 2（SP / ASP）；VC-1；VP8 |
 | 编码 | H.264（Constrained Baseline / Main / High，含 4:4:4）；HEVC（Main / Main10 / Main444 / Main444_10）；AV1 Profile 0；CQP / CBR / VBR |
-| 导出 | `vaExportSurfaceHandle`（DRM PRIME 2，块线性修饰符），解码画面零 CPU 拷贝；可写导出（`WRITE_ONLY` / `READ_WRITE`）后客户端渲染进去的画面直接作编码输入 |
+| 编码头 | H.264 / HEVC 的客户端参数集、SEI / RAW；AV1 sequence header，与实际硬件码流保持一致 |
+| 导出 | `vaExportSurfaceHandle`（DRM PRIME 2，块线性修饰符），只读导出反映当前画面，解码画面零 CPU 拷贝；可写导出（`WRITE_ONLY` / `READ_WRITE`）后客户端渲染进去的画面直接作编码输入 |
 | 导入 | DRM PRIME / PRIME 2 的 dma-buf 作编码输入（NV12 / P010 / P012 / BGRA），经 GPU copy engine 送入 NVENC |
 | 视频处理 | `VAProfileNone` + `VAEntrypointVideoProc`（Ada）：双线性缩放、源裁剪、目的区域与背景色、NV12 / P010 / P012 / P016 / 444P / Q416 / RGB32 之间互转、BT.601 / 709 / 2020 矩阵与 full / limited range；无滤镜 |
 
@@ -163,7 +164,8 @@ A VA-API driver for NVIDIA GPUs written in Rust. It talks directly to the open N
 |---|---|
 | Decode | H.264; HEVC (Main / Main10 / Main12 / Main444 / Main444_10 / Main444_12); VP9 Profile 0 / 2; AV1 Profile 0 (8 / 10-bit); MPEG-2; MPEG-4 Part 2 (SP / ASP); VC-1; VP8 |
 | Encode | H.264 (Constrained Baseline / Main / High incl. 4:4:4); HEVC (Main / Main10 / Main444 / Main444_10); AV1 Profile 0; CQP / CBR / VBR |
-| Export | `vaExportSurfaceHandle` (DRM PRIME 2, block-linear modifiers), no CPU copy for decoded frames; after a writable export (`WRITE_ONLY` / `READ_WRITE`) what the client renders into it is the encoder input |
+| Client headers | H.264 / HEVC parameter sets and SEI / RAW; AV1 sequence headers, consistent with the hardware bitstream |
+| Export | `vaExportSurfaceHandle` (DRM PRIME 2, block-linear modifiers), read-only exports reflect current contents and decoded frames need no CPU copy; after a writable export (`WRITE_ONLY` / `READ_WRITE`) what the client renders into it is the encoder input |
 | Import | DRM PRIME / PRIME 2 dma-bufs as encoder input (NV12 / P010 / P012 / BGRA), fed to NVENC by the GPU copy engine |
 | Video processing | `VAProfileNone` + `VAEntrypointVideoProc` (Ada): bilinear scaling, source crop, output region and background colour, conversion between NV12 / P010 / P012 / P016 / 444P / Q416 / RGB32, BT.601 / 709 / 2020 matrices, full / limited range; no filters |
 
