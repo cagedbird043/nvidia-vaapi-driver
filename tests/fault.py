@@ -8,7 +8,7 @@
 - encode：解码 surface 经导出 backing 与 copy engine 送进 h264_vaapi，编码结果逐帧与干净码流的同一转码一致；
 - decode-only：输出留在 GPU（ffmpeg 不调 vaSyncSurface，只看提交路径），失败状态不能让后续提交挂死。
 
-readback 经 `vaSyncSurface` 后 `vaDeriveImage`，即同步路径。
+readback 经 `vaSyncSurface` 后尝试derive，不能真实共享时回退GetImage，即同步读回路径。
 
 每条路径还要求驱动报出错误（ffmpeg 退出码或日志），且在超时内结束（无挂死）。
 

@@ -157,6 +157,8 @@ int main(int argc, char **argv) {
                         desc.num_objects, desc.num_layers, (unsigned long long)desc.objects[0].drm_format_modifier);
             int planes = full ? 3 : 2;
             if ((int)desc.num_layers != planes) { fprintf(stderr, "expected %d layers, got %u\n", planes, desc.num_layers); return 1; }
+            if (desc.num_objects != 1) { fprintf(stderr, "one allocation must export one distinct object\n"); return 1; }
+            for (int plane = 0; plane < planes; plane++) if (desc.layers[plane].object_index[0] != 0) return 1;
             for (int plane = 0; plane < planes; plane++) {
                 int channels = plane == 1 && !full ? 2 : 1;
                 int pw = plane == 0 || full ? w : w / 2, ph = plane == 0 || full ? h : h / 2;
@@ -169,6 +171,22 @@ int main(int argc, char **argv) {
                         break;
                     }
                 free(got);
+            }
+            if (!full) {
+                VADRMPRIMESurfaceDescriptor standard=desc;
+                standard.layers[1].drm_format=bytes==1?VA_FOURCC('G','R','8','8'):VA_FOURCC('G','R','3','2');
+                VASurfaceAttrib attrs[]={
+                    {.type=VASurfaceAttribMemoryType,.flags=VA_SURFACE_ATTRIB_SETTABLE,.value={.type=VAGenericValueTypeInteger,.value.i=VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2}},
+                    {.type=VASurfaceAttribExternalBufferDescriptor,.flags=VA_SURFACE_ATTRIB_SETTABLE,.value={.type=VAGenericValueTypePointer,.value.p=&standard}}};
+                VASurfaceID imported; CHECK(vaCreateSurfaces(d,render_target_format,w,h,&imported,1,attrs,2));
+                VAImageFormat imported_format={.fourcc=standard.fourcc,.byte_order=VA_LSB_FIRST};
+                VAImage imported_image; CHECK(vaCreateImage(d,&imported_format,w,h,&imported_image));
+                CHECK(vaGetImage(d,imported,0,0,w,h,imported_image.image_id));
+                unsigned char *imported_base; CHECK(vaMapBuffer(d,imported_image.buf,(void **)&imported_base));
+                for (int p=0;p<2;p++) for (int row=0;row<(p?(h+1)/2:h);row++) {
+                    if (memcmp(imported_base+imported_image.offsets[p]+(size_t)row*imported_image.pitches[p],base+image.offsets[p]+(size_t)row*image.pitches[p],(size_t)w*bytes)) { fprintf(stderr,"standard GR input frame %d plane %d row %d differs\n",frames,p,row); bad=1; }
+                }
+                CHECK(vaUnmapBuffer(d,imported_image.buf)); CHECK(vaDestroyImage(d,imported_image.image_id)); CHECK(vaDestroySurfaces(d,&imported,1));
             }
             CHECK(vaUnmapBuffer(d, image.buf));
             CHECK(vaDestroyImage(d, image.image_id));

@@ -4,15 +4,16 @@
 use crate::{va::*, FAILED, INVALID, NV12, P010, Q416, R, YUV444P};
 use nvrm::video::{enc::ingest, vpp};
 use std::{
-    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    os::{fd::{AsRawFd, BorrowedFd, OwnedFd}, unix::fs::MetadataExt},
 };
 
-/// DRM_FORMAT_ARGB8888 / XRGB8888 ("AR24" / "XR24"): the same little-endian BGRA byte order as
-/// VA_FOURCC_ARGB / XRGB; DRM_FORMAT_ABGR8888 / XBGR8888 ("AB24" / "XB24"): bytes R, G, B, A.
+/// DRM RGB formats name the little-endian pixel word; VA formats name bytes in memory.
 const AR24: u32 = u32::from_le_bytes(*b"AR24");
 const XR24: u32 = u32::from_le_bytes(*b"XR24");
 const AB24: u32 = u32::from_le_bytes(*b"AB24");
 const XB24: u32 = u32::from_le_bytes(*b"XB24");
+const BA24: u32 = u32::from_le_bytes(*b"BA24");
+const BX24: u32 = u32::from_le_bytes(*b"BX24");
 const P012: u32 = VA_FOURCC_P012;
 const P016: u32 = VA_FOURCC_P016;
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
@@ -32,8 +33,10 @@ pub enum Kind {
     Q416,
     /// 8-bit B, G, R, A in memory order.
     Bgra,
-    /// 8-bit R, G, B, A in memory order (VideoProc only; the encoder takes BGRA).
+    /// 8-bit R, G, B, A/X in memory order.
     Rgba,
+    /// 8-bit A/X, R, G, B in memory order.
+    Argb,
 }
 impl Kind {
     pub fn of(fourcc: u32) -> Option<Self> {
@@ -42,14 +45,15 @@ impl Kind {
             P010 | P012 | P016 => Some(Kind::P01x),
             YUV444P => Some(Kind::Yuv444),
             Q416 => Some(Kind::Q416),
-            VA_FOURCC_ARGB | VA_FOURCC_XRGB | VA_FOURCC_BGRA | VA_FOURCC_BGRX | AR24 | XR24 => Some(Kind::Bgra),
+            VA_FOURCC_BGRA | VA_FOURCC_BGRX | AR24 | XR24 => Some(Kind::Bgra),
             VA_FOURCC_RGBA | VA_FOURCC_RGBX | AB24 | XB24 => Some(Kind::Rgba),
+            VA_FOURCC_ARGB | VA_FOURCC_XRGB | BA24 | BX24 => Some(Kind::Argb),
             _ => None,
         }
     }
     fn planes(self) -> usize {
         match self {
-            Kind::Bgra | Kind::Rgba => 1,
+            Kind::Bgra | Kind::Rgba | Kind::Argb => 1,
             Kind::Nv12 | Kind::P01x => 2,
             Kind::Yuv444 | Kind::Q416 => 3,
         }
@@ -58,7 +62,7 @@ impl Kind {
         match self {
             Kind::Nv12 | Kind::Yuv444 => 1,
             Kind::P01x | Kind::Q416 => 2,
-            Kind::Bgra | Kind::Rgba => 4,
+            Kind::Bgra | Kind::Rgba | Kind::Argb => 4,
         }
     }
 }
@@ -78,7 +82,7 @@ pub struct Dma {
     objects: Vec<OwnedFd>,
     sizes: Vec<u32>,
     modifiers: Vec<u64>,
-    /// Luma and CbCr for 4:2:0, luma, Cb and Cr for 4:4:4, one plane for BGRA.
+    /// Luma and CbCr for 4:2:0, luma, Cb and Cr for 4:4:4, one plane for packed RGB.
     planes: Vec<Plane>,
 }
 
@@ -90,6 +94,18 @@ fn duplicate(fd: i32) -> R<OwnedFd> {
     unsafe { BorrowedFd::borrow_raw(fd) }
         .try_clone_to_owned()
         .map_err(|_| INVALID)
+}
+
+fn rgb_drm(fourcc: u32) -> Option<u32> {
+    Some(match fourcc {
+        VA_FOURCC_BGRA | AR24 => AR24,
+        VA_FOURCC_BGRX | XR24 => XR24,
+        VA_FOURCC_RGBA | AB24 => AB24,
+        VA_FOURCC_RGBX | XB24 => XB24,
+        VA_FOURCC_ARGB | BA24 => BA24,
+        VA_FOURCC_XRGB | BX24 => BX24,
+        _ => return None,
+    })
 }
 
 fn dma_buf_size(fd: &OwnedFd) -> R<u32> {
@@ -109,19 +125,44 @@ impl Dma {
         height: u32,
         objects: Vec<OwnedFd>,
         modifiers: Vec<u64>,
-        planes: Vec<Plane>,
+        mut planes: Vec<Plane>,
+        bounds: Option<&[u32]>,
     ) -> R<Self> {
         let kind = Kind::of(fourcc).ok_or_else(|| {
             eprintln!("rustnv: unsupported external fourcc {fourcc:#x}");
             UNSUPPORTED_MEMORY
         })?;
         let wanted = kind.planes();
-        if planes.len() < wanted || objects.is_empty() || planes.iter().any(|p| p.object >= objects.len()) {
+        if planes.len() != wanted || objects.is_empty() || modifiers.len() != objects.len() || planes.iter().any(|p| p.object >= objects.len()) {
             return Err(INVALID);
         }
-        let sizes = objects.iter().map(dma_buf_size).collect::<R<Vec<_>>>()?;
-        let dma = Self { fourcc, kind, width, height, objects, sizes, modifiers, planes };
-        dma.source()?; // layout and modifier checked up front
+        let mut unique = Vec::new();
+        let mut identities = Vec::new();
+        let mut sizes: Vec<u32> = Vec::new();
+        let mut mods = Vec::new();
+        let mut indices = Vec::with_capacity(objects.len());
+        for (i, fd) in objects.into_iter().enumerate() {
+            let actual = dma_buf_size(&fd)?;
+            let size = bounds.map_or(actual, |bounds| bounds[i]);
+            if size == 0 || size > actual { return Err(INVALID); }
+            let file = std::fs::File::from(fd);
+            let stat = file.metadata().map_err(|_| INVALID)?;
+            let identity = (stat.dev(), stat.ino());
+            if let Some(index) = identities.iter().position(|id| *id == identity) {
+                if mods[index] != modifiers[i] { return Err(INVALID); }
+                sizes[index] = sizes[index].min(size);
+                indices.push(index);
+            } else {
+                indices.push(unique.len());
+                identities.push(identity);
+                unique.push(OwnedFd::from(file));
+                sizes.push(size);
+                mods.push(modifiers[i]);
+            }
+        }
+        for plane in &mut planes { plane.object = indices[plane.object]; }
+        let dma = Self { fourcc, kind, width, height, objects: unique, sizes, modifiers: mods, planes };
+        dma.validate()?;
         Ok(dma)
     }
     /// `VADRMPRIMESurfaceDescriptor`: layers are flattened into one plane list, so a client may
@@ -135,11 +176,13 @@ impl Dma {
         let modifiers = desc.objects[..objects].iter().map(|o| o.drm_format_modifier).collect();
         let mut planes = Vec::new();
         for layer in &desc.layers[..desc.num_layers as usize] {
+            if layer.num_planes == 0 || layer.num_planes as usize > layer.object_index.len() { return Err(INVALID); }
             for p in 0..(layer.num_planes as usize).min(layer.object_index.len()) {
                 planes.push(Plane { object: layer.object_index[p] as usize, offset: layer.offset[p], pitch: layer.pitch[p] });
             }
         }
-        Self::new(desc.fourcc, desc.width, desc.height, fds, modifiers, planes)
+        let sizes: Vec<_> = desc.objects[..objects].iter().map(|o| o.size).collect();
+        Self::new(desc.fourcc, desc.width, desc.height, fds, modifiers, planes, Some(&sizes))
     }
     /// Legacy `VASurfaceAttribExternalBuffers` carry no modifier: only buffers the client vouches for
     /// as linear (`NVD_DRM_PRIME_ASSUME_LINEAR`, as in the C driver) are imported.
@@ -166,7 +209,7 @@ impl Dma {
             })
             .collect();
         let modifiers = vec![DRM_FORMAT_MOD_LINEAR; buffers];
-        Self::new(ext.pixel_format, ext.width, ext.height, fds, modifiers, planes)
+        Self::new(ext.pixel_format, ext.width, ext.height, fds, modifiers, planes, None)
     }
     /// A decode surface's exported backing: one dma-buf holding luma then the chroma planes at
     /// `offsets[1]` (CbCr) for 4:2:0, or `offsets[1]` (Cb) and `offsets[2]` (Cr) for 4:4:4.
@@ -176,7 +219,7 @@ impl Dma {
         let planes = offsets[..kind.planes()].iter().map(|&offset| Plane { object: 0, offset, pitch }).collect();
         let objects = vec![fd.try_clone().map_err(|_| FAILED)?];
         let dma = Self { fourcc, kind, width, height, objects, sizes: vec![size], modifiers: vec![modifier], planes };
-        dma.source()?;
+        dma.validate()?;
         Ok(dma)
     }
     fn layout(&self) -> R<ingest::Layout> {
@@ -192,15 +235,28 @@ impl Dma {
         }
         Ok(layout)
     }
-    /// The description the RM ingests; borrows this buffer's descriptors.
+    fn validate(&self) -> R {
+        if self.width == 0 || self.height == 0 { return Err(INVALID); }
+        let layout = self.layout()?;
+        let line = self.width.checked_mul(self.kind.bytes_per_sample()).ok_or(INVALID)?;
+        for (i, plane) in self.planes.iter().enumerate() {
+            let line = if i > 0 && matches!(self.kind, Kind::Nv12 | Kind::P01x) { self.width.div_ceil(2).checked_mul(2).and_then(|w| w.checked_mul(self.kind.bytes_per_sample())).ok_or(INVALID)? } else { line };
+            let rows = if i == 0 || matches!(self.kind, Kind::Yuv444 | Kind::Q416) { self.height } else { self.height.div_ceil(2) };
+            let description = ingest::Plane { fd: self.objects[plane.object].as_raw_fd(), offset: u64::from(plane.offset), pitch: plane.pitch };
+            crate::gpu(ingest::check_plane(layout, &description, line, rows, u64::from(self.sizes[plane.object])).map_err(|e| e.to_string()))?;
+        }
+        Ok(())
+    }
+    /// The description the RM ingests; borrows the validated buffer's descriptors.
     pub fn source(&self) -> R<ingest::Source> {
+        let layout = self.layout()?;
         let plane = |i: usize| {
             let p = self.planes[i.min(self.planes.len() - 1)];
             ingest::Plane { fd: self.objects[p.object].as_raw_fd(), offset: u64::from(p.offset), pitch: p.pitch }
         };
         Ok(ingest::Source {
             planes: [plane(0), plane(1), plane(2)],
-            layout: self.layout()?,
+            layout,
             bytes_per_sample: self.kind.bytes_per_sample(),
             chroma444: matches!(self.kind, Kind::Yuv444 | Kind::Q416),
         })
@@ -232,6 +288,7 @@ impl Dma {
             Kind::Q416 => vpp::Pixels::Yuv444 { bits: 10 },
             Kind::Bgra => vpp::Pixels::Rgb(vpp::RgbOrder::Bgra),
             Kind::Rgba => vpp::Pixels::Rgb(vpp::RgbOrder::Rgba),
+            Kind::Argb => vpp::Pixels::Rgb(vpp::RgbOrder::Argb),
         }
     }
     /// The VideoProc picture of this buffer, named `key` in the import cache; borrows the descriptors.
@@ -248,8 +305,7 @@ impl Dma {
     pub fn export(&self, composed: bool) -> R<VADRMPRIMESurfaceDescriptor> {
         let planes = self.kind.planes();
         let composed_format = match self.kind {
-            Kind::Bgra => Some(AR24),
-            Kind::Rgba => Some(AB24),
+            Kind::Bgra | Kind::Rgba | Kind::Argb => Some(rgb_drm(self.fourcc).ok_or(INVALID)?),
             Kind::Yuv444 => Some(u32::from_le_bytes(*b"YU24")),
             Kind::Q416 => None,
             Kind::Nv12 | Kind::P01x => Some(self.fourcc),
@@ -261,19 +317,18 @@ impl Dma {
             0
         };
         let mut desc = VADRMPRIMESurfaceDescriptor { fourcc: self.fourcc, width: self.width, height: self.height, num_objects: self.objects.len() as u32, ..Default::default() };
-        for (i, fd) in self.objects.iter().enumerate() {
-            let copy = fd.try_clone().map_err(|_| FAILED)?;
+        let copies = self.objects.iter().map(|fd| fd.try_clone().map_err(|_| FAILED)).collect::<R<Vec<_>>>()?;
+        for (i, copy) in copies.into_iter().enumerate() {
             desc.objects[i].fd = std::os::fd::IntoRawFd::into_raw_fd(copy);
             desc.objects[i].size = self.sizes[i];
             desc.objects[i].drm_format_modifier = self.modifiers[i];
         }
         let drm = |p: usize| match (self.kind, p) {
             (Kind::Nv12 | Kind::Yuv444, 0) | (Kind::Yuv444, _) => u32::from_le_bytes(*b"R8  "),
-            (Kind::Nv12, _) => u32::from_le_bytes(*b"RG88"),
+            (Kind::Nv12, _) => crate::chroma_layer_format(1),
             (Kind::P01x | Kind::Q416, 0) | (Kind::Q416, _) => u32::from_le_bytes(*b"R16 "),
-            (Kind::P01x, _) => u32::from_le_bytes(*b"RG32"),
-            (Kind::Bgra, _) => AR24,
-            (Kind::Rgba, _) => AB24,
+            (Kind::P01x, _) => crate::chroma_layer_format(2),
+            (Kind::Bgra | Kind::Rgba | Kind::Argb, _) => layer_format,
         };
         desc.num_layers = layers as u32;
         for (l, layer) in desc.layers[..layers].iter_mut().enumerate() {
@@ -301,9 +356,52 @@ mod tests {
         assert_eq!(Kind::of(P010), Some(Kind::P01x));
         assert_eq!(Kind::of(VA_FOURCC_P016), Some(Kind::P01x));
         assert_eq!(Kind::of(AR24), Some(Kind::Bgra));
-        assert_eq!(Kind::of(VA_FOURCC_ARGB), Some(Kind::Bgra));
+        assert_eq!(Kind::of(VA_FOURCC_ARGB), Some(Kind::Argb));
         assert_eq!(Kind::of(u32::from_le_bytes(*b"444P")), Some(Kind::Yuv444));
         assert_eq!(Kind::of(u32::from_le_bytes(*b"Q416")), Some(Kind::Q416));
         assert_eq!(Kind::of(u32::from_le_bytes(*b"YUY2")), None);
+    }
+
+    fn allocation(size: u64) -> OwnedFd {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!("rustnv-dma-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.set_len(size).unwrap();
+        file.into()
+    }
+
+    #[test]
+    fn distinct_object_identity_and_export_lifetime() {
+        use std::os::fd::FromRawFd;
+        let fd = allocation(64);
+        let duplicate = fd.try_clone().unwrap();
+        let dma = Dma::new(NV12, 8, 4, vec![fd, duplicate], vec![0, 0], vec![Plane { object: 0, offset: 0, pitch: 8 }, Plane { object: 1, offset: 32, pitch: 8 }], None).unwrap();
+        assert_eq!(dma.objects.len(), 1);
+        for composed in [false, true] {
+            let desc = dma.export(composed).unwrap();
+            assert_eq!(desc.num_objects, 1);
+            let uv = if composed { &desc.layers[0] } else { &desc.layers[1] };
+            let p = usize::from(composed);
+            assert_eq!((uv.object_index[p], uv.offset[p], uv.pitch[p]), (0, 32, 8));
+            // The caller owns each returned descriptor independently of the surface's object.
+            let exported = unsafe { OwnedFd::from_raw_fd(desc.objects[0].fd) };
+            assert_eq!(std::fs::File::from(exported).metadata().unwrap().len(), 64);
+        }
+        let desc = dma.export(true).unwrap();
+        drop(dma);
+        let exported = unsafe { OwnedFd::from_raw_fd(desc.objects[0].fd) };
+        assert_eq!(std::fs::File::from(exported).metadata().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn actual_and_declared_extent_are_both_enforced() {
+        let planes = || vec![Plane { object: 0, offset: 0, pitch: 8 }, Plane { object: 0, offset: 32, pitch: 8 }];
+        assert!(Dma::new(NV12, 8, 4, vec![allocation(47)], vec![0], planes(), None).is_err());
+        assert!(Dma::new(NV12, 8, 4, vec![allocation(64)], vec![0], planes(), Some(&[47])).is_err());
+        assert!(Dma::new(NV12, 8, 4, vec![allocation(64)], vec![0], planes(), Some(&[65])).is_err());
+        assert!(Dma::new(NV12, 9, 4, vec![allocation(64)], vec![0], planes(), None).is_err());
+        assert!(Dma::new(NV12, 8, 0, vec![allocation(64)], vec![0], planes(), None).is_err());
     }
 }

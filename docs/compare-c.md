@@ -38,7 +38,7 @@ C 版的 VideoProc 是最小实现：只做同尺寸、原点为 0 的同格式�
 | max_subpic_formats / max_display_attributes | 1 / 1 | 1 / 1 |
 | str_vendor | `VA-API NVDEC/NVENC driver [direct backend]`，Chromium GPU 进程加前缀 `Chromium fake libva driver compatible: ` | `Rust NVIDIA RM NVDEC/NVENC driver`，同样的 Chromium 前缀判断（`--type=gpu-process`） |
 
-`vainfo -a` 逐 profile / entrypoint 比较（`/dev/dri/renderD129`）：除 vendor 串和 JPEG Baseline 外属性完全一致，包括 MPEG-4 的 `MaxPictureWidth/Height`（C 版报 0，因为 MPEG-4 在 C 版被禁用；rustnv 报 2048）；解码最大尺寸为 H.264 / VP8 4096、MPEG-2 4080、MPEG-4 / VC-1 2048、HEVC / VP9 / AV1 8192（8192×4320 的 HEVC / VP9 / AV1 逐字节通过 `tests/decode.py`）。profile 的出现顺序不同，`vainfo` 按驱动返回的顺序打印。`vaCreateConfig` 与 C 版一样只看 `VAConfigAttribRTFormat`，其余属性忽略。
+能力按各自实现返回。rustnv 解码最大尺寸为 H.264 / VP8 4096、MPEG-2 4080、MPEG-4 / VC-1 2048、HEVC / VP9 / AV1 8192；不提供 JPEG。编码的 packed headers 支持、HEVC minCU / CTB / alignment 与实际码流合同见 [design.md](design.md#编码)。编码配置验证 RTFormat、RateControl 和 PackedHeaders，`vaQueryConfigAttributes` 返回已协商的 packed mask。
 
 ## 环境变量与兼容行为
 
@@ -52,7 +52,7 @@ C 版读取的变量，与 rustnv 的处理：
 | 设备选择（未设 `NVD_GPU`） | libva 的 DRM fd 属于 NVIDIA 就用它；否则用第一块 NVIDIA 渲染节点 | 同 |
 | `NVD_MAX_INSTANCES` | 进程内同时打开的 VA display 上限，超出返回 `VA_STATUS_ERROR_HW_BUSY`，`vaTerminate` 释放 | 同 |
 | `NVD_DRM_PRIME_ASSUME_LINEAR` | 旧 DRM_PRIME 描述符按线性接受 | 同 |
-| `NVD_ENABLE_CLIENT_PACKED_HEADERS` / `NVD_DISABLE_CLIENT_PACKED_HEADERS` | 默认忽略应用 packed SPS/PPS，使用 NVENC 生成的参数集；前者打开把客户端头拼进码流的兼容路径（C 版自注“脆弱”） | 固定为默认行为（RM 生成的参数集），不提供拼接路径 |
+| `NVD_ENABLE_CLIENT_PACKED_HEADERS` / `NVD_DISABLE_CLIENT_PACKED_HEADERS` | 默认忽略应用 packed SPS/PPS，使用 NVENC 生成的参数集；前者打开把客户端头拼进码流的兼容路径（C 版自注“脆弱”） | 由 VA PackedHeaders 协商；客户端参数集驱动 setup 与码流生成，支持 SEI / RAW 的生命周期、转义和 AU 顺序 |
 | `NVD_BACKEND`（`direct` / `egl`） | 选导出后端 | 无后端之分，变量被忽略，不报错 |
 | Chromium vendor 前缀 | GPU 进程（`--type=gpu-process`）的 vendor 串加前缀，Chrome 据此用 DRM_PRIME_2 导入编码输入 | 同 |
 | `NVD_DECODE_SURFACE_COUNT`、`NVD_SINGLE_BUFFER`、`NVD_MAX_DETACHED_BACKING_IMAGE(S/_BYTES)` | CUDA 解码器 surface 数、backing 缓存 | 不适用：rustnv 的 surface 池由应用绑定的 render target 数决定，没有 backing 缓存 |
@@ -62,7 +62,7 @@ C 版读取的变量，与 rustnv 的处理：
 
 | 应用 | 测试 | C 版 | rustnv |
 |---|---|---|---|
-| `vainfo -a` | 全量文本 | 见上，除 vendor 串、JPEG、顺序外一致 | 同 |
+| `vainfo -a` | 各自能力与 profile | 原始输出作为参考 | 按真实能力返回，以实际消费与码流合同验收 |
 | ffmpeg（`-hwaccel vaapi`） | 解码 H.264 / HEVC / HEVC Main10 / VP9 / AV1 / MPEG-2 / VP8 | 通过 | 通过 |
 | ffmpeg | 解码 MPEG-4 part 2 | ffmpeg 静默回落软解（CPU 约 4 s / 3000 帧） | 硬解 |
 | ffmpeg | 编码 `h264_vaapi` / `hevc_vaapi` / `av1_vaapi`，CQP 与 CBR，1080p / 4K，含硬解到硬编的转码 | 通过 | 通过 |

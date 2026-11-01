@@ -4,8 +4,8 @@
 
 ## 架构
 
-- 每个 context 一个 worker 线程持有 RM 会话；VA 回调把解码和导出拷贝排进队列后返回，`vaSyncSurface`、`vaDeriveImage`、
-  `vaGetImage` 不持全局锁等待完成。worker 退出时未完成的工作置为失败，等待方不会卡死。
+- 每个 context 一个 worker 线程持有 RM 会话；VA 回调把解码和导出拷贝排进队列后返回，`vaSyncSurface`、
+  `vaGetImage` 不持全局锁等待完成。CPU derived image 直接共享上传存储；worker 退出时未完成的工作置为失败，等待方不会卡死。
 - 解码只提交，不在 worker 上等。导出拷贝、读回由 copy engine 在 GPU 上 acquire 解码的 timeline，排在解码之后（RM 报告 native 64 位 timeline 时；否则 RM 在提交拷贝前 CPU 等待解码）；
   拷贝完成后再检查该帧的引擎状态（AV1 与旧格式的 `error_status`），失败的帧让拷贝、读回、`vaSyncSurface` 与编码输入都返回错误。
   没有拷贝的等待方（`vaSyncSurface`、`vaQuerySurfaceStatus`、编码 / VideoProc 的输入依赖）第一次等待时请 worker 确认该帧。
@@ -20,14 +20,27 @@
 RM 按 NVIDIA 驱动版本精确匹配 ABI，不认识的版本拒绝运行。Turing 及更新代的 NVDEC 全部启用，各代能力按 NVIDIA 驱动的代际规则
 和引擎能力表判断；本驱动实测范围仅为 RTX 4060 Laptop / nvidia-open 615.78.08 / x86_64 glibc。
 
+### Surface 与 DRM PRIME2
+
+CPU picture 是画面权威时，READ_ONLY 导出维护独立 dirty/completion 的显存镜像，不清除 CPU picture。PutImage 或 derived image 的 unmap 使镜像失效；后续同步刷新同一 allocation，已经导出的 fd 可读到新画面。READ_WRITE 先物化当前内容，再把权威交给外部可写 backing；WRITE_ONLY 不要求保留旧 CPU 内容。外部写入不会被旧上传覆盖。
+
+导出返回前等待本次物化的局部工作并传播错误，支持消费者先 SyncSurface、后 Export 的时序。每个真实 allocation 只声明一个 object，各 plane 通过 object_index/offset/pitch 引用它；导入复制 fd 所有权，并按真实对象身份合并 alias、校验声明与实际 extent。
+
+NVIDIA 分层 chroma 导出采用 `RG88/RG32` 的既有 EGL ABI，实际存储仍是 U、V 交错；这不是跨厂商的通用 DRM 通道约定。普通导出和 import/re-export 使用同一映射，标准 `GR88/GR32` 输入也被接受。COMPOSED 保持真实 NV12/P010/P016 等整体格式。
+
+CPU derived image 的 map/unmap 与 surface 共享存储；映射或 image 引用存活时，冲突操作返回 busy。GPU/block-linear surface 不提供伪共享的 derived 副本，读回使用 GetImage。VA ARGB/XRGB 按 A/X,R,G,B 字节映射为 DRM BA24/BX24，GetImage 与同格式 VPP 保持实际颜色和有效 alpha。
+
+NVIDIA 615 对 BA24/BX24 的已测 modifier 查询为 external_only=false，但已观察到 Texture2D/FBO 和 external-texture shader 消费报 GL_OUT_OF_MEMORY。该 EGL 互操作边界不等同于 VA 导出内容错误，也不代表所有 Texture2D 采样方式都不可用；回归通过独立 VA display 的实际 fd 导入、旧 fd 更新及 VPP identity 验证其内容和 alpha。
+
+
 ## 解码
 
 - 逐行，支持非宏块/CTB/超块对齐的显示尺寸。10/12-bit 样本放在 16 位容器高位（P010/P012/Q416，与引擎输出一致）。
 - 12-bit 4:2:0 的 DRM 描述符 fourcc 报 P016（与 C 版一致）；4:4:4 的分层描述符为三个 R8 或 R16 平面，合并描述符仅 444P（`YU24`）。
 - HEVC 4:4:4/12-bit 经 range extension 描述符（`VAPictureParameterBufferHEVCExtension`）；NVDEC 无 AV1 12-bit、VP9/AV1 4:4:4、4:2:2。
-- 解码 surface 作编码输入：8/10-bit 4:2:0 走 copy engine；4:4:4 surface 作编码输入不支持（NVENC 的 4:4:4 输入是交错 chroma，copy engine 一次只能搬一个平面）。
+- 解码 surface 作编码输入不经 CPU：8/10-bit 4:2:0 走 copy engine；4:4:4 的 Cb、Cr 分量由 GPU remap 写入 NVENC 的交错 chroma。
 - 解码参数直接来自 VA-API，转换为 NVDEC 描述符；不重建参数集码流。
-- 输出：NV12 CPU 下载；DRM PRIME2 的 R8 + RG88 分层或 NV12 合并描述符（块线性修饰符）。
+- CPU 下载保留各格式的 plane 与高位对齐样本；DRM PRIME2 的对象、分层和同步合同见上节。
 - 解码所用的 GPU 与 C 版一致地选择：libva 打开的 DRM 设备是 NVIDIA 时用它，否则（别家 GPU 的节点或无 DRM fd）用第一块 NVIDIA 渲染节点；`NVD_GPU` 指定序号。
 
 解码明确拒绝并返回错误的情况：4:2:2、VP9/AV1 4:4:4、AV1 12-bit、H.264 隔行/场编码、H.264 FMO、HEVC PCM 与分离色彩平面、
@@ -60,13 +73,16 @@ C 版的 JPEG Baseline 经 libnvcuvid 的 JPEG 路径解码；nvrm 追踪显示 
 ## 编码
 
 - CQP、CBR、VBR；单个 L0 参考、I/P 帧；GOP / IDR 周期、强制关键帧、初始 QP、min/max QP。
-- 最大尺寸 8192×8192；属性和 profile 对照系统 C 版，包含 HEVC features / block sizes 与 AV1 扩展属性。
+- 最大尺寸 8192×8192；按实际支持的 profile、RTFormat、HEVC tools / block sizes 与 AV1 扩展返回能力。编码配置保存并验证协商的 RateControl 与 PackedHeaders。
 - `vaCreateImage` + `vaPutImage`、`vaDeriveImage` + map / unmap 支持 CPU 上传。直接映射的线性缓冲在 surface 间复用，上传按 RM 的 NVENC tiled layout 写显存。
 - 8-bit 444P 直接交给 RM 做 tiled chroma interleave。Q416 使用每个 context 复用的 chroma staging 缓冲，将两个 16-bit 平面交错后上传；luma 不做 staging 拷贝。
-- H.264 / HEVC 忽略应用 packed SPS/PPS/slice，使用 RM 生成的参数集，在每个 IDR 前重复。AV1 接受 packed sequence 参数，RM 输出 in-band sequence OBU。
-- coded buffer map 返回 `VACodedBufferSegment`（单段链、`VA_CODED_BUF_STATUS_SINGLE_NALU`）。提交当前为同步编码，因此 surface / buffer 同步查询在提交返回后已完成。
-- GPU 从 libva 的 DRM fd 选择，与解码一致。解码 surface（8/10-bit 4:2:0、444P / Q416）作编码输入不经 CPU：surface 的导出 backing（8 行 GOB、单 GOB 块高的块线性）由 GPU copy engine 重排进 NVENC 输入槽，字节与 CPU tiler 一致。4:4:4 的 Cb、Cr 两个平面各用一次 remap 拷贝写进交错 chroma 的偶数 / 奇数分量，另一分量设为 NO_WRITE 保留原值（RM 实机测试 `chroma_444_interleave` 覆盖 1 / 2 字节样本、线性与块线性源、跨 GOB 尺寸与带 padding 的 pitch，结果与 CPU tiler 逐字节一致）。外部 DMA-BUF 的 NV12 / P010 / 444P / Q416 同走 copy engine。BGRA（ARGB / XRGB）由 copy engine 拷进显存线性 scratch，RM 的 compute 内核 `bgra_nv12` 按 BT.709 video range 转成线性 NV12（与 CPU 转换同一套定点系数与取整，逐字节一致），再由 copy engine 写进输入槽；只在已实测的 GPU（Ada）上启用，其余 GPU 回退到系统内存 staging + CPU 转换。
-- RM 的帧率接口为整数，分数帧率四舍五入。RateControl / FrameRate misc 参数被消费；其余 misc（包含 HRD / QualityLevel）与当前 C 后端一样接受但不消费。
+- H.264 / HEVC 支持 packed sequence、picture、MISC 与 RAW，不提供 packed slice。参数和数据可跨 `vaRenderPicture` 配对，驱动持有数据副本；VA buffer 提前销毁不影响提交。SEQUENCE-only / PICTURE-only 由对应的 VA 参数补全缺失类别，保留客户端已提供的参数集。
+- 客户端参数集同时控制硬件 setup 和码流 writer；参数集 ID、QP、POC / frame_num、timing / HRD 等使用同一套语义。失败 picture 不提交参数银行，下一幅图像可恢复；不支持的工具与非法参数在硬件提交前拒绝。H.264 外部参数集模式不支持非参考 P 帧，实际 IDR 的 frame_num 必须为 0。
+- HEVC 的 VA 会话使用 FAST 模板、minCU16、CTB32；`VASurfaceAttribAlignmentSize` 返回宽高 32 对齐，SPS coded extent 必须为可见尺寸的 ceil32，再由原 conformance window 裁剪。TMVP 不提供。外部 PPS 的初始 QP 与硬件 baseline26 的差异通过 VCL slice_qp_delta 表达，保留 CABAC payload 和客户端 PPS。
+- AV1 支持 packed sequence，外部 sequence 的工具开关、颜色、位深与 order_hint 位宽共同控制硬件和软件 frame writer；hint 环绕保持真实 INTER 参考关系。无客户端参数集时沿用自产参数集与周期 IDR。
+- 一个 coded buffer 表示完整 access unit；H.264 / HEVC 顺序为 AUD → 参数集 → prefix SEI → 全部 VCL → suffix SEI，同类保持提交顺序。`VACodedBufferSegment.status` 为 0，不标记 SINGLE_NALU。编码提交同步，提交返回后 surface / buffer 已完成。
+- GPU 从 libva 的 DRM fd 选择，与解码一致。解码 surface（8/10-bit 4:2:0、444P / Q416）作编码输入不经 CPU：surface 的导出 backing（8 行 GOB、单 GOB 块高的块线性）由 GPU copy engine 重排进 NVENC 输入槽，字节与 CPU tiler 一致。4:4:4 的 Cb、Cr 两个平面各用一次 remap 拷贝写进交错 chroma 的偶数 / 奇数分量，另一分量设为 NO_WRITE 保留原值（RM 实机测试 `chroma_444_interleave` 覆盖 1 / 2 字节样本、线性与块线性源、跨 GOB 尺寸与带 padding 的 pitch，结果与 CPU tiler 逐字节一致）。外部 DMA-BUF 的 NV12 / P010 / 444P / Q416 同走 copy engine。RGB32 由 copy engine 拷进显存线性 scratch，`bgra_nv12` 按实际格式的字节通道读取 R/G/B，A/X 不参与 NV12 转换；BT.709 video range 的定点系数和取整与 CPU 一致，再由 copy engine 写进输入槽。GPU 转换只在实测过的 Ada 上启用，其余 GPU 使用系统内存 staging + CPU 转换。
+- RM 的帧率接口为整数，分数帧率四舍五入。VA RateControl / FrameRate misc 参数被消费；VA misc HRD / QualityLevel 不单独控制编码器。packed SPS/VPS 中的 timing / HRD 则参与参数校验、硬件 setup 和码流生成。
 
 FFmpeg 经 `hwupload` 协商不了 H.264 444 和 HEVC Q416，这两种输入由回归脚本里的直接 VA 客户端测试，并检查输出色度/位深。
 

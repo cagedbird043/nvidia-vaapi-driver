@@ -93,10 +93,9 @@ trait Frontend {
     fn release(&mut self, target: u32);
 }
 
-/// A surface's exported backing: one dma-buf holding every plane, named once per plane (the VA
-/// descriptor lists one object per plane, each a duplicate of the same buffer).
+/// A surface's exported backing: one dma-buf holding every plane, named once as one object.
 pub struct Export {
-    pub fds: Vec<OwnedFd>,
+    pub fd: OwnedFd,
     pub pitches: [u32; 3],
     pub offsets: [u32; 3],
     pub size: u32,
@@ -105,11 +104,7 @@ pub struct Export {
 impl Export {
     pub fn try_clone(&self) -> Result<Self, String> {
         Ok(Self {
-            fds: self
-                .fds
-                .iter()
-                .map(|fd| fd.try_clone().map_err(|e| e.to_string()))
-                .collect::<Result<_, _>>()?,
+            fd: self.fd.try_clone().map_err(|e| e.to_string())?,
             pitches: self.pitches,
             offsets: self.offsets,
             size: self.size,
@@ -183,11 +178,8 @@ impl OutputPool {
             );
         }
         let backing = &self.surfaces[&id];
-        let fds = (0..format.planes())
-            .map(|_| backing.allocation.fd.try_clone().map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
         Ok(Export {
-            fds,
+            fd: backing.allocation.fd.try_clone().map_err(|e| e.to_string())?,
             pitches: [backing.pitch; 3],
             offsets: backing.offsets,
             size: backing.size,
@@ -303,10 +295,10 @@ impl Decoder {
             .pictures
             .get(&target)
             .ok_or("surface has not been decoded")?;
-        let readers = dmabuf_fence(&output.fds[0])?;
-        let raw = |i: usize| output.fds.get(i).map_or(-1, |fd| fd.as_raw_fd());
+        let readers = dmabuf_fence(&output.fd)?;
+        let fd = output.fd.as_raw_fd();
         let target = Target {
-            dmabuf_fd: [raw(0), raw(1), raw(2)],
+            dmabuf_fd: [fd; 3],
             offset: output.offsets.map(u64::from),
             pitch: output.pitches,
             modifier: output.modifier,

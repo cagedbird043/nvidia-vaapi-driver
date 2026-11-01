@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # Local development overrides this with a path [patch] in .cargo/config.toml (not committed).
-nvrm = { package = "nv-bionic-native", git = "https://github.com/cagedbird043/nvrm", rev = "cb3633b2e73fce16d1c2631f181f64f0d42e9fc1", default-features = false }
+nvrm = { package = "nv-bionic-native", git = "https://github.com/cagedbird043/nvrm", rev = "50e7c8372ed126ea75f478c0739628636976930f", default-features = false }
 
 [build-dependencies]
 bindgen = "0.72"

@@ -23,8 +23,9 @@ static int fd_count(void){char cmd[64];int n=0;snprintf(cmd,64,"ls /proc/%d/fd |
 
 static VASurfaceID reimport(VADisplay d, VASurfaceID s, int w, int h) {
     VADRMPRIMESurfaceDescriptor desc;
+    CHECK(vaSyncSurface(d, s));
     CHECK(vaExportSurfaceHandle(d, s, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &desc));
-    CHECK(vaSyncSurface(d, s)); // the export queues the copy into the shared backing; sync waits for it
+    if (desc.num_objects != 1 || desc.num_layers != 1 || desc.layers[0].num_planes != 2 || desc.layers[0].object_index[0] || desc.layers[0].object_index[1]) return VA_INVALID_SURFACE;
     VASurfaceAttrib at[2] = {
         {.type=VASurfaceAttribMemoryType,.flags=VA_SURFACE_ATTRIB_SETTABLE,.value={.type=VAGenericValueTypeInteger,.value.i=VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2}},
         {.type=VASurfaceAttribExternalBufferDescriptor,.flags=VA_SURFACE_ATTRIB_SETTABLE,.value={.type=VAGenericValueTypePointer,.value.p=&desc}}};

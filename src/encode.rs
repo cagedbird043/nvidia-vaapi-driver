@@ -1,10 +1,10 @@
 //! VA-API encoding parameters and a thread-confined native RM session.
 #![allow(non_upper_case_globals)] // Match libva's public ABI constant spelling.
 use crate::{
-    array, count, dimensions, external_buffer_attr, gpu, image_format, import::{Dma, Kind}, input_image, new_input, out, surface_attr, va::*,
-    Completion, Driver, ENC_MAX_DIM, FAILED, IMAGE_FORMATS, INVALID, MAX_DIM, NV12, P010, P012, P016, Q416, R, YUV444P, profile_rt,
+    Completion, Driver, ENC_MAX_DIM, FAILED, IMAGE_FORMATS, INVALID, MAX_DIM, NV12, P010, P012, P016, Q416, R, UNIMPL, YUV444P, array, count, dimensions, external_buffer_attr, gpu, image_format, import::{Dma, Kind}, input_image, new_input, out, profile_rt, surface_attr, va::*,
 };
 use nvrm::video::enc::{EncConfig, Encoder, ENC_AV1, ENC_H264, ENC_HEVC};
+use nvrm::video::enc::packed::PackedPicture;
 use std::{mem::size_of, sync::{mpsc, Arc}, thread};
 
 pub const PROFILES: &[VAProfile] = &[
@@ -37,7 +37,7 @@ pub fn attribute(p: VAProfile, t: VAConfigAttribType) -> u32 {
             } else {
                 VA_ENC_PACKED_HEADER_SEQUENCE
                     | VA_ENC_PACKED_HEADER_PICTURE
-                    | VA_ENC_PACKED_HEADER_SLICE
+                    | VA_ENC_PACKED_HEADER_MISC
                     | VA_ENC_PACKED_HEADER_RAW_DATA
             }
         }
@@ -73,13 +73,12 @@ pub fn attribute(p: VAProfile, t: VAConfigAttribType) -> u32 {
         {
             let mut v = VAConfigAttribValEncHEVCFeatures::default();
             unsafe {
+                v.bits.set_amp(1);
                 v.bits.set_sao(1);
-                v.bits.set_temporal_mvp(1);
                 v.bits.set_strong_intra_smoothing(1);
-                v.bits.set_dependent_slices(1);
-                v.bits.set_sign_data_hiding(1);
                 v.bits.set_constrained_intra_pred(1);
-                v.bits.set_weighted_prediction(1);
+                v.bits.set_transform_skip(u32::from(matches!(p, VAProfileHEVCMain | VAProfileHEVCMain444)));
+                v.bits.set_cu_qp_delta(1);
                 v.bits.set_deblocking_filter_disable(1);
                 v.value
             }
@@ -97,10 +96,11 @@ pub fn attribute(p: VAProfile, t: VAConfigAttribType) -> u32 {
             unsafe {
                 v.bits.set_log2_max_coding_tree_block_size_minus3(2);
                 v.bits.set_log2_min_coding_tree_block_size_minus3(2);
+                // VA sessions use the native FAST partition templates (minimum CU 16).
                 v.bits.set_log2_min_luma_coding_block_size_minus3(1);
                 v.bits.set_log2_max_luma_transform_block_size_minus2(3);
-                v.bits.set_log2_max_pcm_coding_block_size_minus3(2);
-                v.bits.set_log2_min_pcm_coding_block_size_minus3(1);
+                v.bits.set_max_max_transform_hierarchy_depth_inter(3);
+                v.bits.set_max_max_transform_hierarchy_depth_intra(3);
                 v.value
             }
         }
@@ -138,6 +138,7 @@ struct Request {
     force: bool,
     frame: Frame,
     output: Vec<u8>,
+    packed: Option<crate::packed::Headers>,
     reply: mpsc::Sender<(Option<Input>, Vec<u8>, R)>,
 }
 pub struct Session {
@@ -149,9 +150,14 @@ pub struct Session {
     force: bool,
     pic_qp: i32,
     misc_qp: bool,
+    packed: Option<Box<crate::packed::State>>,
+    picture: Option<PackedPicture>,
+    pps_id: u32,
+    headers: Option<crate::packed::Headers>,
+    failed: bool,
 }
 impl Session {
-    pub fn new(p: VAProfile, rc: u32, pci: [u32; 4], w: u32, h: u32) -> R<Self> {
+    pub fn new(p: VAProfile, rc: u32, packed: u32, pci: [u32; 4], w: u32, h: u32) -> R<Self> {
         let cfg = EncConfig {
             codec: match p {
                 VAProfileAV1Profile0 => ENC_AV1,
@@ -207,13 +213,16 @@ impl Session {
                             continue;
                         }
                     };
-                    let result = (|| {
+                    let mut previous_syntax: Option<Option<nvrm::video::enc::packed::PackedSyntax>> = None;
+                    let mut previous_settings = None;
+                    let mut result = (|| {
                         if enc.is_none() {
                             enc = Some(gpu(
                                 Encoder::open_on(&r.cfg, Some(pci)).map_err(|e| e.to_string())
                             )?);
                         }
                         let e = enc.as_mut().unwrap();
+                        previous_settings = Some((e.cfg.qp_i, e.cfg.qp_p, e.cfg.min_qp, e.cfg.max_qp, e.frame_only()));
                         e.cfg.qp_i = r.cfg.qp_i;
                         e.cfg.qp_p = r.cfg.qp_p;
                         e.cfg.min_qp = r.cfg.min_qp;
@@ -222,16 +231,25 @@ impl Session {
                             Frame::Cpu(input) => upload(e, input, &mut chroma)?,
                             Frame::Dma { key, dma, ready } => ingest(e, *key, dma, ready)?,
                         }
+                        if let Some(headers) = &mut r.packed {
+                            if let Some(syntax) = headers.syntax.take() { previous_syntax = Some(gpu(e.replace_packed_syntax(Some(syntax)).map_err(|e| e.to_string()))?); }
+                            gpu(e.set_frame_only(true).map_err(|e| e.to_string()))?;
+                        }
+                        if let Some(headers) = &r.packed { if headers.client_parameters { gpu(e.set_packed_picture(headers.picture.clone()).map_err(|e| e.to_string()))?; } }
                         r.output.clear();
-                        let t = gpu(e.submit(r.force).map_err(|e| e.to_string()))?;
-                        // NVENC generates H.264/HEVC parameter sets; application copies are ignored.
-                        if first
+                        let submitted = if r.packed.as_ref().is_none_or(|p| !p.client_parameters) { e.submit(r.force) }
+                            else { e.submit_ex(r.force, false, -1) };
+                        let t = gpu(submitted.map_err(|e| e.to_string()))?;
+                        if let Some(headers) = &r.packed { headers.aud(&mut r.output); }
+                        if r.packed.as_ref().is_none_or(|p| !p.client_parameters) && (first
                             || r.force
-                            || (e.cfg.idr_period > 0 && since_idr >= e.cfg.idr_period as u32)
+                            || (e.cfg.idr_period > 0 && since_idr >= e.cfg.idr_period as u32))
                         {
                             e.headers(&mut r.output);
                         }
+                        if let Some(headers) = &r.packed { headers.prefix(&mut r.output); }
                         let frame = gpu(e.wait(t, &mut r.output).map_err(|e| e.to_string()))?;
+                        if let Some(headers) = &r.packed { headers.suffix(&mut r.output); }
                         first = false;
                         since_idr = if frame.idr { 1 } else { since_idr + 1 };
                         if frame.ucode_error != 0 {
@@ -239,6 +257,16 @@ impl Session {
                         }
                         Ok(())
                     })();
+                    if result.is_err() {
+                        if let Some(e) = enc.as_mut() {
+                            if let Some((qp_i, qp_p, min_qp, max_qp, frame_only)) = previous_settings {
+                                e.cfg.qp_i = qp_i; e.cfg.qp_p = qp_p; e.cfg.min_qp = min_qp; e.cfg.max_qp = max_qp;
+                                let _ = e.take_packed_picture();
+                                if let Some(previous) = previous_syntax { if let Err(error) = gpu(e.replace_packed_syntax(previous).map_err(|e| e.to_string())) { result = Err(error); } }
+                                if let Err(error) = gpu(e.set_frame_only(frame_only).map_err(|e| e.to_string())) { result = Err(error); }
+                            }
+                        }
+                    }
                     let input = match r.frame {
                         Frame::Cpu(input) => Some(input),
                         Frame::Dma { .. } => None,
@@ -250,7 +278,12 @@ impl Session {
         Ok(Self {
             tx,
             join: Some(join),
+            packed: (packed != 0).then(|| Box::new(crate::packed::State::new(cfg.codec, packed))),
             cfg,
+            picture: None,
+            pps_id: 0,
+            headers: None,
+            failed: false,
             target: None,
             coded: None,
             force: false,
@@ -265,6 +298,12 @@ impl Session {
         self.target = Some(target);
         self.coded = None;
         self.force = false;
+        self.picture = None;
+        self.pps_id = 0;
+        if self.headers.is_some() { if let Some(packed) = &mut self.packed { packed.invalidate(); } }
+        self.headers = None;
+        self.failed = false;
+        if let Some(packed) = &mut self.packed { packed.begin(); }
         Ok(())
     }
     fn qp(&mut self, q: i32) {
@@ -276,22 +315,25 @@ impl Session {
     }
     pub fn render(&mut self, kind: VABufferType, b: &[u8]) -> R {
         match kind {
+            VAEncPackedHeaderParameterBufferType => {
+                if b.len() != size_of::<VAEncPackedHeaderParameterBuffer>() { return Err(INVALID); }
+                self.packed.as_mut().ok_or(INVALID)?.parameter(record(b)?)?;
+            }
+            VAEncPackedHeaderDataBufferType => self.packed.as_mut().ok_or(INVALID)?.data(b)?,
             VAEncSequenceParameterBufferType => match self.cfg.codec {
                 ENC_H264 => {
                     let s: VAEncSequenceParameterBufferH264 = record(b)?;
-                    let crop = if s.frame_cropping_flag == 0 {
+                    if let Some(state) = self.packed.as_mut().filter(|s| s.needs_defaults()) { state.parameters.h264_sequence = Some(s); }
+                    let crop: u32 = if s.frame_cropping_flag == 0 {
                         0
                     } else if unsafe { s.seq_fields.bits.chroma_format_idc() } == 3 {
                         1
                     } else {
                         2
                     };
-                    self.cfg.width = (s.picture_width_in_mbs as u32 * 16
-                        - crop * (s.frame_crop_left_offset + s.frame_crop_right_offset))
-                        as i32;
-                    self.cfg.height = (s.picture_height_in_mbs as u32 * 16
-                        - crop * (s.frame_crop_top_offset + s.frame_crop_bottom_offset))
-                        as i32;
+                    let extent = |coded: u32, first: u32, last: u32| first.checked_add(last).and_then(|v| v.checked_mul(crop)).and_then(|v| coded.checked_sub(v)).filter(|v| *v > 0).ok_or(INVALID);
+                    self.cfg.width = extent(u32::from(s.picture_width_in_mbs) * 16, s.frame_crop_left_offset, s.frame_crop_right_offset)? as i32;
+                    self.cfg.height = extent(u32::from(s.picture_height_in_mbs) * 16, s.frame_crop_top_offset, s.frame_crop_bottom_offset)? as i32;
                     self.cfg.idr_period = if s.intra_idr_period > 0 {
                         s.intra_idr_period
                     } else {
@@ -304,12 +346,14 @@ impl Session {
                     if s.time_scale > 0
                         && unsafe { s.vui_fields.bits.timing_info_present_flag() } != 0
                     {
-                        let den = s.num_units_in_tick.max(1) * 2;
-                        self.cfg.fps = ((s.time_scale + den / 2) / den).max(1) as i32;
+                        let den = u64::from(s.num_units_in_tick.max(1)) * 2;
+                        self.cfg.fps = ((u64::from(s.time_scale) + den / 2) / den).max(1) as i32;
                     }
                 }
                 ENC_HEVC => {
                     let s: VAEncSequenceParameterBufferHEVC = record(b)?;
+                    if unsafe { s.seq_fields.bits.sps_temporal_mvp_enabled_flag() } != 0 { return Err(UNIMPL); }
+                    if let Some(state) = self.packed.as_mut().filter(|s| s.needs_defaults()) { state.parameters.hevc_sequence = Some(s); }
                     self.cfg.width = s.pic_width_in_luma_samples as i32;
                     self.cfg.height = s.pic_height_in_luma_samples as i32;
                     self.cfg.idr_period = if s.intra_idr_period > 0 {
@@ -329,6 +373,7 @@ impl Session {
                 }
                 _ => {
                     let s: VAEncSequenceParameterBufferAV1 = record(b)?;
+                    if self.packed.is_some() && (s.hierarchical_flag != 0 || s.ip_period > 1) { return Err(INVALID); }
                     self.cfg.idr_period = s.intra_period as i32;
                     if s.bits_per_second > 0 {
                         self.cfg.bitrate = s.bits_per_second as i32;
@@ -338,41 +383,55 @@ impl Session {
             VAEncPictureParameterBufferType => match self.cfg.codec {
                 ENC_H264 => {
                     let p: VAEncPictureParameterBufferH264 = record(b)?;
+                    if let Some(state) = self.packed.as_mut() {
+                        state.reference = unsafe { p.pic_fields.bits.reference_pic_flag() != 0 };
+                        if state.needs_defaults() { state.parameters.h264_picture = Some(p); }
+                    }
                     self.coded = Some(p.coded_buf);
                     self.force = unsafe { p.pic_fields.bits.idr_pic_flag() != 0 };
                     self.pic_qp = p.pic_init_qp as i32;
+                    self.picture = Some(PackedPicture::H264 { frame_num: u32::from(p.frame_num), poc: p.CurrPic.TopFieldOrderCnt });
+                    self.pps_id = u32::from(p.pic_parameter_set_id);
                     if self.cfg.rc_mode == 0 {
                         self.qp(self.pic_qp)
                     }
                 }
                 ENC_HEVC => {
                     let p: VAEncPictureParameterBufferHEVC = record(b)?;
+                    if let Some(state) = self.packed.as_mut().filter(|s| s.needs_defaults()) { state.parameters.hevc_picture = Some(p); }
                     self.coded = Some(p.coded_buf);
                     self.force = unsafe { p.pic_fields.bits.idr_pic_flag() != 0 };
                     self.pic_qp = p.pic_init_qp as i32;
+                    self.picture = Some(PackedPicture::Hevc { poc: p.decoded_curr_pic.pic_order_cnt });
+                    self.pps_id = u32::from(p.slice_pic_parameter_set_id);
                     if self.cfg.rc_mode == 0 {
                         self.qp(self.pic_qp)
                     }
                 }
                 _ => {
                     let p: VAEncPictureParameterBufferAV1 = record(b)?;
+                    if self.packed.is_some() && unsafe { p.picture_flags.bits.frame_type() } > 1 { return Err(INVALID); }
                     self.cfg.width = p.frame_width_minus_1 as i32 + 1;
                     self.cfg.height = p.frame_height_minus_1 as i32 + 1;
                     self.coded = Some(p.coded_buf);
                     self.force = unsafe { p.picture_flags.bits.frame_type() == 0 };
+                    self.picture = Some(PackedPicture::Av1 { order_hint: u32::from(p.order_hint) });
                     if self.cfg.rc_mode == 0 {
                         self.qp(p.base_qindex as i32)
                     }
                 }
             },
-            VAEncSliceParameterBufferType if self.cfg.rc_mode == 0 => match self.cfg.codec {
+            VAEncSliceParameterBufferType => match self.cfg.codec {
                 ENC_H264 => {
                     let s: VAEncSliceParameterBufferH264 = record(b)?;
-                    self.qp(self.pic_qp + s.slice_qp_delta as i32)
+                    if self.packed.is_some() && s.slice_type % 5 == 1 { return Err(INVALID); }
+                    if self.cfg.rc_mode == 0 { self.qp(self.pic_qp + s.slice_qp_delta as i32) }
                 }
                 ENC_HEVC => {
                     let s: VAEncSliceParameterBufferHEVC = record(b)?;
-                    self.qp(self.pic_qp + s.slice_qp_delta as i32)
+                    if unsafe { s.slice_fields.bits.slice_temporal_mvp_enabled_flag() } != 0 { return Err(UNIMPL); }
+                    if self.packed.is_some() && s.slice_type == 0 { return Err(INVALID); }
+                    if self.cfg.rc_mode == 0 { self.qp(self.pic_qp + s.slice_qp_delta as i32) }
                 }
                 _ => {}
             },
@@ -421,12 +480,8 @@ impl Session {
         }
         Ok(())
     }
-    pub fn encode(&mut self, frame: Frame, output: Vec<u8>) -> R<(Option<Input>, Vec<u8>)> {
-        self.target.take().ok_or(INVALID)?;
-        let fourcc = match &frame {
-            Frame::Cpu(input) => input.fourcc,
-            Frame::Dma { dma, .. } => dma.fourcc,
-        };
+    pub fn prepare(&mut self, fourcc: u32) -> R {
+        if self.failed { self.target = None; return Err(INVALID); }
         self.cfg.bit_depth = if matches!(fourcc, P010 | Q416) || Kind::of(fourcc) == Some(Kind::P01x) {
             10
         } else {
@@ -441,6 +496,17 @@ impl Session {
             .max(lo);
         self.cfg.qp_i = self.cfg.qp_i.clamp(lo, hi);
         self.cfg.qp_p = self.cfg.qp_p.clamp(lo, hi);
+        self.headers = match &mut self.packed {
+            Some(state) => match state.finish(&self.cfg, self.picture.clone().ok_or(INVALID)?, self.pps_id, self.pic_qp) {
+                Ok(headers) => Some(headers),
+                Err(error) => { self.target = None; return Err(error); }
+            },
+            None => None,
+        };
+        Ok(())
+    }
+    pub fn encode(&mut self, frame: Frame, output: Vec<u8>) -> R<(Option<Input>, Vec<u8>, R)> {
+        let packed = self.headers.take();
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Message::Encode(Request {
@@ -448,12 +514,13 @@ impl Session {
                 force: self.force,
                 frame,
                 output,
+                packed,
                 reply: tx,
             }))
             .map_err(|_| FAILED)?;
         let (i, o, r) = rx.recv().map_err(|_| FAILED)?;
-        r?;
-        Ok((i, o))
+        if let Some(state) = &mut self.packed { if r.is_ok() { state.commit(); } else { state.invalidate(); } }
+        Ok((i, o, r))
     }
     /// A surface was destroyed: its cached GPU import is dropped by the encoder thread.
     pub fn forget(&self, surface: u32) {
@@ -497,9 +564,10 @@ fn ingest(e: &mut Encoder, key: u32, dma: &Dma, ready: &[Arc<Completion>]) -> R 
     dma.wait_writers()?;
     let source = dma.source()?;
     gpu(match dma.kind {
-        Kind::Bgra => e.load_dmabuf_bgra(u64::from(key), &source),
-        Kind::Rgba => return Err(VA_STATUS_ERROR_INVALID_SURFACE as VAStatus),
-        _ => e.load_dmabuf(u64::from(key), &source),
+        Kind::Nv12 | Kind::P01x | Kind::Yuv444 | Kind::Q416 => e.load_dmabuf(u64::from(key), &source),
+        Kind::Bgra => e.load_dmabuf_rgb(u64::from(key), &source, nvrm::video::vpp::RgbOrder::Bgra),
+        Kind::Rgba => e.load_dmabuf_rgb(u64::from(key), &source, nvrm::video::vpp::RgbOrder::Rgba),
+        Kind::Argb => e.load_dmabuf_rgb(u64::from(key), &source, nvrm::video::vpp::RgbOrder::Argb),
     }
     .map_err(|e| e.to_string()))
 }
@@ -580,6 +648,7 @@ pub(super) unsafe fn create_config(
         return Err(VA_STATUS_ERROR_UNSUPPORTED_PROFILE as VAStatus);
     }
     let mut rc = VA_RC_CQP;
+    let mut packed = 0;
     for attr in array(attrs, count(n)?)? {
         let supported = attribute(profile, attr.type_);
         if supported == VA_ATTRIB_NOT_SUPPORTED || attr.value & !supported != 0 {
@@ -588,34 +657,33 @@ pub(super) unsafe fn create_config(
         if attr.type_ == VAConfigAttribRateControl {
             rc = attr.value;
         }
+        if attr.type_ == VAConfigAttribEncPackedHeaders { packed = attr.value; }
     }
     let key = d.id()?;
-    d.enc_configs.insert(key, (profile, rc));
+    d.enc_configs.insert(key, (profile, rc, packed));
     out(id, key)
 }
 
 pub(super) unsafe fn query_config(
-    profile: VAProfile,
+    config: (VAProfile, u32, u32),
     p: *mut VAProfile,
     e: *mut VAEntrypoint,
     attrs: *mut VAConfigAttrib,
     n: *mut i32,
 ) -> R {
+    let (profile, rc, packed) = config;
     out(p, profile)?;
     out(e, VAEntrypointEncSlice)?;
-    out(
-        attrs,
-        VAConfigAttrib {
-            type_: VAConfigAttribRTFormat,
-            value: rt(profile),
-        },
-    )?;
-    out(n, 1)
+    if attrs.is_null() { return Err(INVALID); }
+    for (i, (type_, value)) in [(VAConfigAttribRTFormat, rt(profile)), (VAConfigAttribRateControl, rc), (VAConfigAttribEncPackedHeaders, packed)].into_iter().enumerate() {
+        attrs.add(i).write(VAConfigAttrib { type_, value });
+    }
+    out(n, 3)
 }
 
 pub(super) unsafe fn create_context(
     d: &mut Driver,
-    config: (VAProfile, u32),
+    config: (VAProfile, u32, u32),
     w: i32,
     h: i32,
     targets: *mut u32,
@@ -630,32 +698,32 @@ pub(super) unsafe fn create_context(
         d.surface(*target)?;
     }
     let key = d.id()?;
-    let (profile, rc) = config;
+    let (profile, rc, packed) = config;
     d.enc_contexts
-        .insert(key, Session::new(profile, rc, d.pci, w as u32, h as u32)?);
+        .insert(key, Session::new(profile, rc, packed, d.pci, w as u32, h as u32)?);
     out(id, key)
 }
 
 pub(super) unsafe fn render_picture(d: &mut Driver, id: u32, ids: *mut u32, n: i32) -> R {
-    for key in array(ids, count(n)?)? {
-        let buffer = d.buffer(*key)?;
-        if buffer.context != Some(id) || buffer.mapped {
-            return Err(INVALID);
+    let result = (|| {
+        for key in array(ids, count(n)?)? {
+            let buffer = d.buffers.get(key).ok_or(VA_STATUS_ERROR_INVALID_BUFFER as VAStatus)?;
+            if buffer.context != Some(id) || buffer.mapped || d.enc_contexts[&id].target.is_none() { return Err(INVALID); }
+            let bytes = &buffer.bytes[..buffer.size as usize * buffer.count as usize];
+            d.enc_contexts.get_mut(&id).unwrap().render(buffer.kind, bytes)?;
         }
-        let buffer = &d.buffers[key];
-        let bytes = &buffer.bytes[..buffer.size as usize * buffer.count as usize];
-        d.enc_contexts
-            .get_mut(&id)
-            .unwrap()
-            .render(buffer.kind, bytes)?;
-    }
-    Ok(())
+        Ok(())
+    })();
+    if result.is_err() { d.enc_contexts.get_mut(&id).unwrap().failed = true; }
+    result
 }
 
 pub(super) unsafe fn map_buffer(d: &mut Driver, id: u32, p: *mut *mut std::ffi::c_void) -> R {
+    if p.is_null() { return Err(INVALID); }
     if let Some(surface) = d.buffer(id)?.derived {
+        if crate::busy(d, surface) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); }
         let buffer = d.buffers.get_mut(&id).unwrap();
-        if buffer.mapped {
+        if buffer.mapped || buffer.writing {
             return Err(INVALID);
         }
         let input = d
@@ -671,13 +739,14 @@ pub(super) unsafe fn map_buffer(d: &mut Driver, id: u32, p: *mut *mut std::ffi::
         .buffers
         .get_mut(&id)
         .ok_or(VA_STATUS_ERROR_INVALID_BUFFER as VAStatus)?;
-    if buffer.mapped {
+    if buffer.mapped || buffer.writing {
         return Err(INVALID);
     }
     let mapped = if let Some(segment) = buffer.coded.as_mut() {
         segment.buf = buffer.bytes.as_mut_ptr().cast();
         segment.size = buffer.bytes.len() as u32;
-        segment.status = VA_CODED_BUF_STATUS_SINGLE_NALU;
+        // A segment carries the complete access unit, including any parameter sets and metadata.
+        segment.status = 0;
         segment.as_mut() as *mut VACodedBufferSegment as *mut std::ffi::c_void
     } else {
         buffer.bytes.as_mut_ptr().cast()
@@ -705,6 +774,9 @@ pub(super) fn unmap_buffer(d: &mut Driver, id: u32) -> R {
             .as_mut()
             .ok_or(INVALID)?;
         std::mem::swap(&mut input.bytes, &mut buffer.bytes);
+        let s = d.surfaces.get_mut(&surface).unwrap();
+        s.cpu_dirty = true;
+        s.upload = None;
     }
     Ok(())
 }
@@ -740,7 +812,7 @@ pub(super) unsafe fn create_image(
 
 pub(super) fn derive_input_image(d: &mut Driver, surface: u32) -> R<Option<VAImage>> {
     let s = d.surface(surface)?;
-    // Decoded, processed, imported and client-written pictures are read back into a copy.
+    // A GPU/block-linear picture has no truthful shared CPU mapping; GetImage provides readback.
     if s.import.is_some() || s.decode.is_some() || s.processed.is_some() || s.writable {
         return Ok(None);
     }
@@ -755,6 +827,7 @@ pub(super) fn derive_input_image(d: &mut Driver, surface: u32) -> R<Option<VAIma
     let image = input_image(d, &input, w, h)?;
     d.buffers.get_mut(&image.buf).unwrap().derived = Some(surface);
     d.surfaces.get_mut(&surface).unwrap().input = Some(input);
+    d.surfaces.get_mut(&surface).unwrap().cpu_dirty = true;
     Ok(Some(image))
 }
 
@@ -771,6 +844,7 @@ pub(super) fn put_image(
         .ok_or(VA_STATUS_ERROR_INVALID_IMAGE as VAStatus)?;
     let buffer = d.buffer(image.buf)?;
     let s = d.surface(surface)?;
+    if crate::busy(d, surface) || crate::derived(d, surface) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); }
     // The picture of an imported or writably exported surface is the client's to write.
     if s.import.is_some() || s.writable {
         return Err(VA_STATUS_ERROR_INVALID_SURFACE as VAStatus);
@@ -788,27 +862,33 @@ pub(super) fn put_image(
         || sw != image.width as u32
         || sh != image.height as u32
         || buffer.mapped
+        || buffer.writing
     {
         return Err(INVALID);
     }
-    let bytes = &d.buffers[&image.buf].bytes;
-    let s = d.surfaces.get_mut(&surface).unwrap();
-    let input = s.input.get_or_insert_with(|| Input {
+    let origin = buffer.derived;
+    if let Some(origin) = origin { d.surface(origin)?.input.as_ref().ok_or(INVALID)?; }
+    let mut input = d.surfaces.get_mut(&surface).unwrap().input.take().unwrap_or_else(|| Input {
         bytes: Vec::new(),
         fourcc: image.format.fourcc,
         pitch: image.pitches[0] as usize,
         offsets: image.offsets.map(|v| v as usize),
     });
+    let bytes = origin.map_or_else(|| &d.buffers[&image.buf].bytes, |origin| &d.surfaces[&origin].input.as_ref().unwrap().bytes);
     input.bytes.resize(bytes.len(), 0);
     input.bytes.copy_from_slice(bytes);
     input.fourcc = image.format.fourcc;
     input.pitch = image.pitches[0] as usize;
     input.offsets = image.offsets.map(|v| v as usize);
+    let s = d.surfaces.get_mut(&surface).unwrap();
+    s.input = Some(input);
     // The upload is now the picture: an earlier decode or VideoProc output no longer is, nor the
     // decode's visible extent (the upload covers the whole surface).
     s.processed = None;
     s.decode = None;
     s.copy = None;
+    s.cpu_dirty = true;
+    s.upload = None;
     s.extent = (s.width, s.height);
     Ok(())
 }
@@ -816,7 +896,7 @@ pub(super) fn put_image(
 /// Copies the `rect` (x, y, w, h) of a surface's CPU picture (a vaPutImage upload or derived image)
 /// into `image`. `Ok(false)`: the surface holds no CPU picture.
 pub(super) fn get_input_image(d: &mut Driver, surface: u32, rect: (u32, u32, u32, u32), image: &VAImage) -> R<bool> {
-    let Some(input) = d.surface(surface)?.input.as_ref() else { return Ok(false) };
+    let Some(input) = d.surfaces.get(&surface).ok_or(INVALID)?.input.as_ref() else { return Ok(false) };
     // The copy converts nothing: the image has the upload's own format.
     if input.fourcc != image.format.fourcc {
         return Err(VA_STATUS_ERROR_INVALID_IMAGE_FORMAT as VAStatus);
@@ -825,7 +905,6 @@ pub(super) fn get_input_image(d: &mut Driver, surface: u32, rect: (u32, u32, u32
     let (x, y, w, h) = rect;
     let bps = from.bytes_per_sample() as usize;
     let (column, row_bytes) = (x as usize * bps, w as usize * bps);
-    let input = input.clone();
     let dest = d.buffers.get_mut(&image.buf).ok_or(VA_STATUS_ERROR_INVALID_IMAGE as VAStatus)?;
     if dest.mapped {
         return Err(INVALID);
@@ -874,7 +953,7 @@ pub(super) unsafe fn query_surface_attributes(
         values.retain(|value| value.type_ != VASurfaceAttribPixelFormat);
         values.extend(formats.iter().map(|f| surface_attr(VASurfaceAttribPixelFormat, *f, true)));
     }
-    if let Some(&(profile, _)) = d.enc_configs.get(&config) {
+    if let Some(&(profile, _, _)) = d.enc_configs.get(&config) {
         values[3] = surface_attr(VASurfaceAttribMaxWidth, ENC_MAX_DIM, false);
         values[4] = surface_attr(VASurfaceAttribMaxHeight, ENC_MAX_DIM, false);
         values[6] = surface_attr(
@@ -893,6 +972,13 @@ pub(super) unsafe fn query_surface_attributes(
             if rt & mask != 0 {
                 values.push(surface_attr(VASurfaceAttribPixelFormat, fourcc, true));
             }
+        }
+        if matches!(profile, VAProfileHEVCMain | VAProfileHEVCMain10 | VAProfileHEVCMain444 | VAProfileHEVCMain444_10) {
+            // NVENC codes complete CTBs; consumers must signal and crop that coded extent.
+            let mut alignment = VASurfaceAttribAlignmentStruct::default();
+            alignment.bits.set_log2_width_alignment(5);
+            alignment.bits.set_log2_height_alignment(5);
+            values.push(surface_attr(VASurfaceAttribAlignmentSize, alignment.value, false));
         }
     }
     if d.vpp_configs.contains(&config) {

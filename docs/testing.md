@@ -15,11 +15,14 @@
 | `tests/vpp.py` | VideoProc：直接 VA 客户端 `tests/vpp_probe.c` 的像素级单项与 ffmpeg `scale_vaapi` 对照（`--only probe` / `--only ffmpeg`） |
 | `tests/fault.py` | 解码状态失败注入：坏帧不交给读回、编码与同步；`--stress` 加长跑、并发 4 进程、中途中断 |
 | `tests/chrome.py` | Chrome WebCodecs：硬解、硬编、硬解直送硬编（含裁剪）的每一帧按画面里的帧号校验，不能是旧帧或错帧；`--driver-dir system` 测已安装驱动 |
-| `tests/state.py` | surface 画面位置的状态转移（`tests/surface_state.c`）：解码、`vaPutImage`、VideoProc 输出、可写导出后的 EGL 写入两两先后发生，`vaGetImage`、`vaDeriveImage` 与 VideoProc 都读到后发生的那个；默认加载 debug 构建 |
+| `tests/state.py` | surface 权威状态、RO/RW × COMPOSED/SEPARATE、同旧 fd 的 CPU 更新、独立 VA/EGL 消费、derived image 的共享写回与 busy/销毁边界；GPU 读回使用 GetImage，默认加载 debug 构建 |
 
 `cargo test --release` 只跑无需 GPU 的单元测试。
 
 debug 构建（`cargo build`）在每次 VA 调用后检查 surface 状态不变量（`Surface::violations`：解码、VideoProc 输出、CPU 画面至多其一；可写导出的 surface 有导出显存而无 CPU 画面；导入的 surface 没有自己的画面等），违反即打印 `rustnv: surface N state invariant broken` 并 abort。release 构建不含这项检查。其余脚本也可指向 debug 构建（`--driver` / `--driver-dir` / `--library` 改到 `target/debug`，该目录需有 `rustnv_drv_video.so -> librustnv_drv_video.so` 链接）一起跑出断言。
+
+Surface/export 合同回归在 RTX 4060 Laptop / NVIDIA 615.78.08 上通过 16/16。非对称 NV12/RGB 图案同时检查通道、U/V、有效 alpha，包含 chroma 宽 127 的 padded pitch。ARGB/XRGB 的已知 EGL 消费失败单独输出 OBSERVATION，不计作通过；其实际 fd 经独立 VA display 导入、A→B→PutImage 更新、同格式 VPP identity 和销毁/re-export 顺序均逐像素验证。其他已支持格式继续直接按返回 descriptor 导入 EGL，不改写 layer fourcc。
+
 
 ## 解码回归
 
@@ -154,58 +157,39 @@ python3 tests/encode.py --quick --skip-stability
 ```
 
 脚本默认在独立进程内分别选择系统 `nvidia` 和本仓库构建的 `rustnv`，不安装或修改系统驱动。`--driver` 是 libva 驱动名，`--library` 是驱动目录（`LIBVA_DRIVERS_PATH`，默认 `target/release`，其中需有 `rustnv_drv_video.so` 别名：`ln -sfn librustnv_drv_video.so target/release/rustnv_drv_video.so`）。可用 `--driver` / `--library`、`--reference-driver` / `--reference-library`、`--device` 调整。
-结果保存在 `/tmp/rustnv-encode-regression/results.json`；每一侧分别保存完整编码 `vainfo -a` 和逐 profile 的原始属性值（包含不支持的属性）。
-覆盖三个尺寸、三种 RC、各 120 帧、非 GOP 边界的强制关键帧、软件严格解码、精确帧数/色度/位深、原始像素 PSNR、目标码率 ±10%、码流 `trace_headers` 证明 QP 上下界。
-直接 VA 客户端覆盖 H.264 444 / HEVC 444 10-bit 的 derive 和 put 两种上传路径；另有解码→编码转码和 3000 帧 1080p /proc RSS 采样。
-退出码只判 rustnv：属性与 profile 须与 C 逐值相同，rustnv 的全部用例须满足断言；C 版自身的失败只记录在 JSON 里作对照。
+结果保存在 `/tmp/rustnv-encode-regression/results.json`；两侧分别保存编码 `vainfo -a` 和各 profile 的原始属性供诊断。退出码依据 candidate 的实际调用与码流验收；reference 的失败单独记录。
+覆盖三个尺寸、三种 RC、各 120 帧、强制关键帧、严格软件解码、精确帧数/色度/位深、原始像素 PSNR、目标码率 ±10% 和实际 QP 上下界。PSNR 两输入按同一帧窗口比较，参考缓存按帧数分开。
+直接 VA 客户端覆盖 444P / Q416 的 derive / put 上传、packed buffer 提前销毁、跨 RenderPicture 配对、独立 SEQUENCE / PICTURE mask、错误后的恢复、SEI 的 AU 归属及像素；另有解码→编码转码和 3000 帧 RSS 采样。
 
-2026-10-26 / RTX 4060 Laptop / nvidia-open 615.78.08，C 与 rustnv 的八个编码 profile、全部 57 个属性槽逐值相同：
-
-| 属性 | C / rustnv |
+| 编码合同 | 支持 |
 |---|---|
-| RateControl | CQP / CBR / VBR（22） |
-| PackedHeaders | H.264 / HEVC：sequence / picture / slice / raw（23）；AV1：sequence（1） |
-| MaxRefFrames / MaxSlices | 1 / 1 |
-| PredictionDirection | previous（1） |
-| MaxPictureWidth / Height | 8192 / 8192 |
-| EncQualityRange | VA_ATTRIB_NOT_SUPPORTED |
-| EncHEVCFeatures / BlockSizes | 285561920 / 1573082 |
-| EncAV1 / Ext1 / Ext2 | 0 / 1024 / 8140 |
+| PackedHeaders | H.264 / HEVC：SEQUENCE / PICTURE / MISC / RAW；AV1：SEQUENCE |
+| 参考模型 | 单个 L0 参考、I/P、GOP / 强制 IDR |
+| HEVC | FAST minCU16、CTB32、coded extent 与 surface alignment32；无 TMVP |
+| 最大尺寸 | 8192×8192 |
 
 RTFormat：H.264 constrained baseline / main 与 HEVC main 为 420；H.264 high 为 420 + 444；HEVC main10 为 420_10；main444 为 444；main444_10 为 444_10；AV1 profile0 为 420 + 420_10。未列出的属性与不适用的 HEVC / AV1 属性均返回 `VA_ATTRIB_NOT_SUPPORTED`。
 
-### 实测结果（2026-10-26）
+### 实测结果（2026-11-02）
 
-完整记录：`python3 tests/encode.py --output /tmp/rustnv-encode-final`。
-下表为 1920×1080、120 帧；PSNR 为 CQP 的原始像素比较，CBR/VBR 目标均为 4 Mbit/s。每格按 **rustnv / C** 顺序：
+RTX 4060 Laptop / nvidia-open 615.78.08，使用本地 release 驱动，无诊断 shim、未安装系统驱动。
 
-| profile / 输入 | CQP PSNR（dB） | CBR（Mbit/s） | VBR（Mbit/s） |
-|---|---:|---:|---:|
-| H.264 constrained baseline / NV12 | 47.32 / 47.97 | 3.817 / 3.979 | 3.741 / 3.979 |
-| H.264 main / NV12 | 47.32 / 47.97 | 3.847 / 4.116 | 3.739 / 4.116 |
-| H.264 high / NV12 | 47.29 / 47.96 | 3.852 / 4.051 | 3.734 / 4.051 |
-| H.264 high / 444P（直接 VA） | 48.11 / 45.26 | 4.263 / 4.323 | 4.187 / 4.323 |
-| HEVC main / NV12 | 47.81 / 47.92 | 3.813 / 4.292 | 3.717 / 4.292 |
-| HEVC main10 / P010 | 47.34 / 47.49 | 3.782 / 4.337 | 3.687 / 4.337 |
-| HEVC main444 / 444P | 47.56 / 44.29 | 4.088 / 4.643 | 3.968 / 4.643 |
-| HEVC main444_10 / Q416（直接 VA） | 47.48 / 44.16 | 4.087 / 4.729 | 3.976 / 4.729 |
-| AV1 profile0 / NV12 | 47.75 / 50.18 | 4.171 / 4.367 | 4.096 / 4.367 |
-| AV1 profile0 / P010 | 47.98 / 50.64 | 4.172 / 4.367 | 4.091 / 4.367 |
+| 验证切片 | 结果 |
+|---|---|
+| H.264 / HEVC / AV1 × CQP / CBR / VBR × MKV / MP4，另加 HEVC / AV1 10-bit CQP 两容器 | 22/22；精确帧数、严格解码、有效 extradata |
+| H.264 / HEVC 固定 QP37 | trace 中实际 QP37，参数集各类均为单一版本 |
+| HEVC 8 / 10-bit CQP，640×360、90 帧 | 平均 PSNR 37.6068 / 37.4704 dB；最低逐帧 37.09 / 36.94 dB；coded384 裁剪到360 |
+| AV1 8 / 10-bit CQP，两种容器各270帧 | 仅首帧 KEY，hint255→0 后仍为 INTER；最低逐帧 PSNR 44.97 / 45.26 dB |
+| H.264 / HEVC / AV1 × CBR / VBR，min=max=35 | 6/6；每项120帧，trace 全部 QP35 |
+| 四种 profile 与 H.264 / HEVC 独立 SEQUENCE / PICTURE C probe | 8/8；每项精确2 AU / 2 frames；另永久 wrapper6/6，含 MISC 授权的现代 RAW SEI |
+| DMA / 独立 EGL producer / writable export / 生命周期 | 42/42，见下节 |
+| Chrome WebCodecs | 8/8，各60帧 wrong0，含 canvas、转码和两种裁剪 |
+| GStreamer HEVC | 60/60，PSNR39.2 dB |
+| H.264 1080p 连续3000帧 | 严格解码、帧数正确；RSS 从第334帧135140 KiB 到第2993帧138196 KiB，增加3056 KiB |
 
-三个尺寸合计：rustnv 的 72 个 FFmpeg 用例全部满足帧数、严格软件解码、色度/位深、关键帧、PSNR 和码率断言；直接 VA 444 的 36 个用例全部满足断言。
+native 编码离线切片43 passed / 2 GPU ignored；RGB ingest540组逐字节一致，VPP kernel reference 的3,467,940样本误差≤1 code。既有 Codec2 C ABI 测试程序动态加载最终新库，15种布局的码流与已验证产物逐字节相同；动态码率目标4→1 Mbit/s，稳定窗口各40帧实测3.775896→0.978432 Mbit/s。
 
-C 版作为对照有自己的失败（只记录，不影响退出码）：AV1 忽略第 45 帧强制关键帧（实际 keyframes 为 0/60，rustnv 为 0/45/105）；部分 444 CBR/VBR 超出目标 ±10%；HEVC Q416 无法协商；对尚未解码的 444 surface 调用 derive 失败（put 上传成功，rustnv 两条上传路径都成功）。
-
-两边三个 codec × CBR/VBR 的 min=max=35 都由 `trace_headers` 证明 120 帧量化值恰为 35。FFmpeg 在 CQP 下不提交 qmin/qmax misc，CQP 的上下界由调用者提交 RateControl misc 时生效。
-转码两边均为 120 帧、软件严格解码成功；rustnv 的解码 surface 转码无 CPU 回读。
-
-| 连续 3000 帧 1080p | 热身后 RSS | 结束前 RSS | 增量 |
-|---|---:|---:|---:|
-| rustnv | 133872 KiB（第 330 帧） | 133908 KiB（第 2961 帧） | 36 KiB |
-| C | 336192 KiB（第 324 帧） | 336264 KiB（第 2966 帧） | 72 KiB |
-
-两边均连续编码 3000 帧且严格解码无错误；RSS 在热身后基本稳定，上表保留实际测得的微小增量。
-`cargo build --release` 无警告；`tests/decode.py` 的 9 组全部逐字节一致；nvrm `cargo test --lib video::` 为 61 passed / 20 ignored；176 组 C/Rust NVENC 对照的 setup 和码流全部逐字节一致。
+正式 Git 依赖在不含 `.cargo` 的干净导出树和全新 `CARGO_HOME` 中验证：locked fetch、frozen release build、15项库测试通过；该 release 产物再通过16项 state 与 H.264 / HEVC44410 直接调用探针。未推送 revision 仅经构建进程的临时本地 Git 镜像路由，Cargo source 保留 GitHub URL 与精确 revision；锁文件仅更新 native source，registry 版本及 checksum 不变。
 
 ## 零拷贝输入
 
@@ -215,7 +199,7 @@ C 版作为对照有自己的失败（只记录，不影响退出码）：AV1 �
 | P010 import（HEVC Main10） | 是 | `vaCreateSurfaces` 失败 |
 | BGRA import | 是（线性与块线性码流相同；对 BT.709 参考 PSNR 约 38.6 dB；GPU 转换与 CPU 转换的码流逐字节一致） | `vaEndPicture` 失败（本测试程序下） |
 | 444P / Q416 线性 / 块线性 import（H.264 444、HEVC Main444、Main444_10），与 `vaPutImage` 码流逐字节一致 | 是（656×368、642×362、1280×720、1920×1080） | 未测 |
-| 解码 surface 直接编码（HEVC Main10、AV1 10-bit、HEVC 444 8-bit），与同一解码 `hwupload` 码流逐字节一致 | 是 | 未测 |
+| 解码 surface 直接编码（HEVC Main10、AV1 10-bit、HEVC 444 8-bit），与同一解码 `hwupload` 比较 | 每路45帧、尺寸/位深正确，严格软解后的全部 raw 像素逐字节一致 | 未测 |
 | 解码 → 编码 CPU 回读 | 无 | 无 |
 | 解码 surface 导出再 DRM_PRIME_2 导入编码 | 与直接转码逐字节一致 | 未测 |
 
@@ -232,8 +216,8 @@ BGRA 外部 dma-buf 编码（H.264，300 帧，同一帧只上传一次，`IMP_S
 
 两种转换的输出码流逐字节一致。RM 的实机测试 `bgra_to_nv12_matches_cpu` 直接比对 NVENC 输入槽：极值、纯色、色度棋盘格、随机图（X 字节为垃圾值），1×1 到 1920×1080 的奇偶尺寸，线性（含带 padding 的 pitch）与块线性源，180 组逐字节一致。
 
-测试：`tests/encode.py` 的 `zero_copy` 编译 `tests/dmabuf_import.c`（Vulkan 分配外部 NV12/P010/444P/Q416/BGRA，线性与块线性）与 `tests/dmabuf_export.c`（libav VA-API 解码后导出再导入），逐字节对照同内容 `vaPutImage`、BGRA PSNR 门限、1000 次循环 RSS/fd。FFmpeg 的 VA-API 解码没有 Q416 像素格式（10-bit 4:4:4 硬解在 `vaBeginPicture` 即失败），Q416 解码 surface 的布局由 Q416 import 覆盖。RM 的实机测试 `cargo test --release --lib chroma_444_interleave -- --ignored` 直接比对 4:4:4 色度交错的 copy engine 输出与 CPU tiler。
-可写导出（Sunshine 路径）由 `tests/dmabuf_write.c` 覆盖：H.264 / HEVC / AV1 × NV12 / P010，FFmpeg VA-API 编码器的一个输入 surface 以 `WRITE_ONLY | SEPARATE_LAYERS` 导出一次，两层经 EGL 作渲染目标，每帧画一种新的纯色（只 `glFlush`）后送编码，软解后逐帧比对 Y / Cb / Cr 均值（±2.5）；另跑 1000 次 `READ_WRITE` 导出 / 销毁循环，RSS、fd 与显存不增长。`DMABUF_WRITE_SPIN=n` 让每次绘制在 GPU 上多跑 n 次循环，用来观察 NVIDIA GL 不挂 fence 时的竞争。
+测试：`tests/encode.py` 的 `zero_copy` 编译 `tests/dmabuf_import.c`（外部分配 NV12/P010/444P/Q416/BGRA）、`tests/dmabuf_export.c`（解码后导出再导入）及 `tests/dmabuf_producer.c`。独立 producer 仅由 GBM/EGL 绘制 RGB，关闭原始导入 fd 后，经 VA VideoProc→H.264→软件解码验证四帧的颜色和顺序。解码 surface 与 hwupload 路径使用正确 HEVC / OBU 封装，比较完整解码像素；外部 import 与同内容 vaPutImage 的编码对照、BGRA PSNR、1000次 RSS/fd 循环均保留。Q416 解码 surface 的布局由 Q416 import 覆盖；FFmpeg 的 VA-API 解码没有该像素格式。
+可写导出由 `tests/dmabuf_write.c` 覆盖：H.264 / HEVC / AV1 的 NV12，以及 HEVC / AV1 的 P010，一个输入 surface 导出一次、EGL 每帧更新后编码，五项各120帧、wrong0。各1000次 READ_WRITE 导出/销毁循环 fd 均30→30，RSS 增加4 KiB；四项 import 循环 fd 均44→44，RSS 最大增加120 KiB。GPU总量采样同时受桌面其他进程影响；写入方仍需保证外部 GL 已完成。
 
 ### Chrome 硬件编码（Chrome 156，Wayland 窗口，`--disable-gpu-sandbox`，临时 profile）
 

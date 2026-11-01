@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """在真实 NVIDIA GPU 上逐帧比较 VA-API 与软件解码：参考帧、裁剪、多切片/分块、隐藏帧及尾帧。
 
-10/12 位与 4:4:4 的样片经 va_dump（libavcodec VA-API 解码，vaGetImage 与 vaDeriveImage 各读一遍，不做像素格式转换）
+10/12 位与 4:4:4 的样片经 va_dump（libavcodec VA-API 解码，显式GetImage与derive失败后的GetImage读回路径，不做像素格式转换）
 读出，与 ffmpeg 软解同一像素格式的结果逐字节比较，并把 vaExportSurfaceHandle 导出的各层经 EGL 导入读回，与 vaGetImage 比较；8 位 4:2:0 直接用 ffmpeg hwdownload。
 --c-driver 把同样的样片再交给系统安装的 C 版驱动，只列结果，失败不影响退出码。
 
@@ -220,7 +220,7 @@ def high_aligned(raw, bits):
 
 
 def compare_dump(ffmpeg, dump, clip, fourcc, pix_fmt, device, env, hardware_env, count, egl_probe, hint=()):
-    """va_dump 以 vaGetImage 和 vaDeriveImage 读出的平面与软解逐字节比较，返回错误文字或 None。"""
+    """比较显式GetImage和derive/GetImage回退路径的逐字节平面输出，返回错误文字或 None。"""
     # P010/P012 are FFmpeg pixel formats (samples already in the high bits); Q416 has none, so the
     # planar 4:4:4 decode is shifted up the way the engine writes it.
     semi_planar = {"P010": "p010le", "P012": "p012le"}.get(fourcc)

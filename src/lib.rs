@@ -2,6 +2,8 @@ mod backend;
 mod encode;
 mod import;
 mod vpp;
+mod packed;
+mod packed_defaults;
 mod log;
 pub mod va;
 
@@ -28,12 +30,19 @@ const P012: u32 = u32::from_le_bytes(*b"P012");
 const P016: u32 = u32::from_le_bytes(*b"P016");
 const YUV444P: u32 = u32::from_le_bytes(*b"444P");
 const Q416: u32 = u32::from_le_bytes(*b"Q416");
-/// Packed 8-bit RGB surfaces, by memory byte order. VA_FOURCC_ARGB / XRGB name the
-/// little-endian 0xAARRGGBB word (bytes B, G, R, A) as in Chromium and the C driver.
-const RGB_BGRA: [u32; 4] = [VA_FOURCC_BGRA, VA_FOURCC_BGRX, VA_FOURCC_ARGB, VA_FOURCC_XRGB];
+/// Packed RGB formats are named by their byte order, not a little-endian integer word.
+const RGB_BGRA: [u32; 2] = [VA_FOURCC_BGRA, VA_FOURCC_BGRX];
+const RGB_ARGB: [u32; 2] = [VA_FOURCC_ARGB, VA_FOURCC_XRGB];
 const RGB_RGBA: [u32; 2] = [VA_FOURCC_RGBA, VA_FOURCC_RGBX];
 const ENC_MAX_DIM: u32 = 8192;
 const MAX_DIM: u32 = 8192;
+
+/// NVIDIA EGL exposes interleaved Cb/Cr as raw R/G samples under RG88/RG32.
+/// Keep this vendor ABI for EGL and FFmpeg's high-depth DRM import; the aggregate VA
+/// NV12/P01x format, physical sample order and allocation geometry remain authoritative.
+fn chroma_layer_format(bytes_per_sample: u32) -> u32 {
+    if bytes_per_sample == 1 { u32::from_le_bytes(*b"RG88") } else { u32::from_le_bytes(*b"RG32") }
+}
 /// Decode profiles, as the C driver reports them on NVDEC hardware that decodes them all (VP9 and
 /// AV1 profiles above 0 4:2:0, and the 4:2:2 profiles, do not exist on NVDEC).
 const PROFILES: [VAProfile; 21] = [
@@ -120,17 +129,24 @@ impl Format {
             P012 => Self::of_rt(VA_RT_FORMAT_YUV420_12),
             YUV444P => Self::of_rt(VA_RT_FORMAT_YUV444),
             Q416 => Self::of_rt(VA_RT_FORMAT_YUV444_10),
-            f if RGB_BGRA.contains(&f) || RGB_RGBA.contains(&f) => Some(Self { fourcc, bit_depth: 8, chroma_444: false }),
+            f if RGB_BGRA.contains(&f) || RGB_RGBA.contains(&f) || RGB_ARGB.contains(&f) => Some(Self { fourcc, bit_depth: 8, chroma_444: false }),
             _ => None,
         }
     }
     /// Whether this is a packed RGB format.
     pub fn rgb(self) -> bool {
-        RGB_BGRA.contains(&self.fourcc) || RGB_RGBA.contains(&self.fourcc)
+        RGB_BGRA.contains(&self.fourcc) || RGB_RGBA.contains(&self.fourcc) || RGB_ARGB.contains(&self.fourcc)
     }
     /// The DRM format of an RGB surface's one plane.
     fn rgb_drm(self) -> u32 {
-        if RGB_RGBA.contains(&self.fourcc) { u32::from_le_bytes(*b"AB24") } else { u32::from_le_bytes(*b"AR24") }
+        match self.fourcc {
+            VA_FOURCC_BGRX => u32::from_le_bytes(*b"XR24"),
+            VA_FOURCC_RGBA => u32::from_le_bytes(*b"AB24"),
+            VA_FOURCC_RGBX => u32::from_le_bytes(*b"XB24"),
+            VA_FOURCC_ARGB => u32::from_le_bytes(*b"BA24"),
+            VA_FOURCC_XRGB => u32::from_le_bytes(*b"BX24"),
+            _ => u32::from_le_bytes(*b"AR24"),
+        }
     }
     pub fn rt(self) -> u32 {
         if self.rgb() {
@@ -174,16 +190,17 @@ impl Format {
         let offsets = [0, luma, if self.chroma_444 { luma + chroma } else { 0 }];
         (pitch, offsets, (luma + chroma * (self.planes() as u32 - 1)) as usize)
     }
-    /// DRM format of each plane as the C driver describes them in separate layers.
+    /// DRM formats of separately exported planes, including the NVIDIA chroma view ABI.
     pub fn layer_formats(self) -> [u32; 3] {
-        let (r8, rg88) = (u32::from_le_bytes(*b"R8  "), u32::from_le_bytes(*b"RG88"));
-        let (r16, rg1616) = (u32::from_le_bytes(*b"R16 "), u32::from_le_bytes(*b"RG32"));
+        let r8 = u32::from_le_bytes(*b"R8  ");
+        let r16 = u32::from_le_bytes(*b"R16 ");
+        let uv = chroma_layer_format(self.bytes_per_sample());
         if self.rgb() {
             return [self.rgb_drm(), 0, 0];
         }
         match (self.chroma_444, self.bytes_per_sample()) {
-            (false, 1) => [r8, rg88, 0],
-            (false, _) => [r16, rg1616, 0],
+            (false, 1) => [r8, uv, 0],
+            (false, _) => [r16, uv, 0],
             (true, 1) => [r8; 3],
             (true, _) => [r16; 3],
         }
@@ -563,6 +580,9 @@ struct Surface {
     copy: Option<Arc<Completion>>,
     output: Option<backend::Export>,
     output_dirty: bool,
+    /// CPU picture -> stable backing mirror, independent of picture authority.
+    cpu_dirty: bool,
+    upload: Option<Arc<Completion>>,
     input: Option<encode::Input>,
     /// Latest queued VideoProc output into this surface; its picture is then in `import` or the
     /// `backing` of `output`, and `decode` / `input` no longer apply.
@@ -577,7 +597,7 @@ struct Surface {
 }
 impl Surface {
     fn pending(&self) -> Vec<Arc<Completion>> {
-        self.decode.iter().chain(&self.copy).chain(&self.processed).cloned().collect()
+        self.decode.iter().chain(&self.copy).chain(&self.processed).chain(&self.upload).cloned().collect()
     }
     /// The rules that make the picture's location unambiguous; checked after every call in debug
     /// builds. The picture is the newest of a decode, a VideoProc output, a CPU upload and a write
@@ -605,6 +625,7 @@ struct Buffer {
     count: u32,
     bytes: Vec<u8>,
     mapped: bool,
+    writing: bool,
     coded: Option<Box<VACodedBufferSegment>>,
     derived: Option<u32>,
 }
@@ -614,7 +635,7 @@ struct Driver {
     next: u32,
     /// Decode configs: profile and the render-target formats the client asked for (0: unspecified).
     configs: HashMap<u32, (VAProfile, u32)>,
-    enc_configs: HashMap<u32, (VAProfile, u32)>,
+    enc_configs: HashMap<u32, (VAProfile, u32, u32)>,
     enc_contexts: HashMap<u32, encode::Session>,
     surfaces: HashMap<u32, Surface>,
     contexts: HashMap<u32, Context>,
@@ -692,7 +713,7 @@ impl Driver {
     fn update_output(&mut self, id: u32) -> R {
         let s = self.surfaces.get_mut(&id).ok_or(VA_STATUS_ERROR_INVALID_SURFACE as VAStatus)?;
         if s.decode.is_none() || !s.output_dirty {
-            return Ok(());
+            return s.copy.as_ref().map_or(Ok(()), |work| work.wait());
         }
         let Some(output) = s.output.as_ref() else {
             return Ok(());
@@ -700,10 +721,10 @@ impl Driver {
         let output = gpu(output.try_clone())?;
         let worker = s.worker.as_ref().ok_or(FAILED)?;
         let copy = worker.queue(|done| Command::Copy(id, output, done));
-        let _ = copy.wait();
+        let result = copy.wait();
         s.copy = Some(copy);
         s.output_dirty = false;
-        Ok(())
+        result
     }
     fn export_output(&mut self, id: u32) -> R<backend::Export> {
         self.ensure_output(id)?;
@@ -729,7 +750,7 @@ impl Driver {
         let s = self.surfaces.get_mut(&id).ok_or(VA_STATUS_ERROR_INVALID_SURFACE as VAStatus)?;
         if s.backing.is_none() {
             let o = s.output.as_ref().ok_or(FAILED)?;
-            let dma = import::Dma::from_backing(s.fourcc, &o.fds[0], o.size, o.modifier, o.pitches[0], o.offsets, s.width, s.height)?;
+            let dma = import::Dma::from_backing(s.fourcc, &o.fd, o.size, o.modifier, o.pitches[0], o.offsets, s.width, s.height)?;
             s.backing = Some(Arc::new(dma));
         }
         Ok(s.backing.clone().unwrap())
@@ -759,6 +780,22 @@ impl Driver {
         let dma = self.backing(id)?;
         Ok((dma, self.surface(id)?.pending()))
     }
+}
+
+/// Lends a derived image's actual CPU storage to GetImage, including across unlocked GPU waits.
+fn image_write(d: &mut Driver, buffer: u32, begin: bool) -> R {
+    let b = d.buffer(buffer)?;
+    if begin && (b.mapped || b.writing) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); }
+    if let Some(surface) = b.derived {
+        if begin && busy(d, surface) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); }
+        let s = d.surfaces.get_mut(&surface).ok_or(INVALID)?;
+        let input = s.input.as_mut().ok_or(INVALID)?;
+        let b = d.buffers.get_mut(&buffer).unwrap();
+        std::mem::swap(&mut input.bytes, &mut b.bytes);
+        if !begin { s.cpu_dirty = true; s.upload = None; }
+    }
+    d.buffers.get_mut(&buffer).unwrap().writing = begin;
+    Ok(())
 }
 unsafe fn array<'a, T>(p: *const T, n: usize) -> R<&'a [T]> {
     if n == 0 {
@@ -908,7 +945,7 @@ callback!(create_config(ctx, p: VAProfile, e: VAEntrypoint, attrs: *mut VAConfig
 });
 callback!(destroy_config(ctx, id: u32) |d| { if d.enc_configs.remove(&id).is_some() || d.vpp_configs.remove(&id) { return Ok(()); } d.configs.remove(&id).ok_or(VA_STATUS_ERROR_INVALID_CONFIG as VAStatus)?; Ok(()) });
 callback!(query_config(ctx, id: u32, p: *mut VAProfile, e: *mut VAEntrypoint, attrs: *mut VAConfigAttrib, n: *mut i32) |d| {
-    if let Some(&(profile, _)) = d.enc_configs.get(&id) { return encode::query_config(profile, p, e, attrs, n); }
+    if let Some(&config) = d.enc_configs.get(&id) { return encode::query_config(config, p, e, attrs, n); }
     if d.vpp_configs.contains(&id) { return vpp::query_config(p, e, attrs, n); }
     let (profile, _) = *d.configs.get(&id).ok_or(VA_STATUS_ERROR_INVALID_CONFIG as VAStatus)?;
     if p.is_null() || e.is_null() || attrs.is_null() || n.is_null() { return Err(INVALID); }
@@ -973,7 +1010,7 @@ callback!(create_surfaces2(ctx, format: u32, w: u32, h: u32, surfaces: *mut u32,
         let id = d.id()?;
         d.surfaces.insert(id, Surface {
             width: w, height: h, fourcc, owner: None, worker: None, extent: (w, h),
-            decode: None, copy: None, output: None, output_dirty: false, input: None, processed: None,
+            decode: None, copy: None, output: None, output_dirty: false, cpu_dirty: false, upload: None, input: None, processed: None,
             import: import.clone(), backing: None, writable: false,
         });
         surfaces.add(i).write(id);
@@ -1005,7 +1042,7 @@ unsafe extern "C" fn create_surfaces(
 callback!(destroy_surfaces(ctx, ids: *mut u32, n: i32) |d| {
     let ids = array(ids, count(n)?)?; let mut seen = HashSet::new();
     for id in ids { d.surface(*id)?; if !seen.insert(*id) { return Err(INVALID); }
-        if busy(d, *id) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); }
+        if busy(d, *id) || derived(d, *id) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); }
     }
     for id in ids {
         let s = d.surfaces.remove(id).unwrap();
@@ -1114,7 +1151,7 @@ callback!(create_buffer(ctx, context: u32, kind: VABufferType, size: u32, n: u32
     if !data.is_null() { ptr::copy_nonoverlapping(data as *const u8, bytes.as_mut_ptr(), len); }
     let key = d.id()?;
     d.buffers.insert(key, Buffer {
-        context: Some(context), kind, size, count: n, bytes, mapped: false,
+        context: Some(context), kind, size, count: n, bytes, mapped: false, writing: false,
         coded: if kind == VAEncCodedBufferType { Some(Box::default()) } else { None },
         derived: None,
     });
@@ -1138,6 +1175,7 @@ callback!(begin_picture(ctx, id: u32, target: u32) |d| {
         return d.enc_contexts.get_mut(&id).unwrap().begin(target);
     }
     d.surface(target)?; d.context(id)?;
+    if busy(d, target) || derived(d, target) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); }
     if d.context(id)?.frame.is_none() { retarget(d, id, target)?; }
     let s = d.surface(target)?; let c = d.context(id)?;
     if s.import.is_some() || s.fourcc != c.format.fourcc { return Err(VA_STATUS_ERROR_INVALID_SURFACE as VAStatus); }
@@ -1149,7 +1187,7 @@ callback!(begin_picture(ctx, id: u32, target: u32) |d| {
     let s = d.surfaces.get_mut(&target).unwrap();
     // A surface moving to another decoder must not keep its picture alive in the previous one.
     if let Some(previous) = s.worker.replace(worker.clone()).filter(|p| !Arc::ptr_eq(p, &worker)) { let _ = previous.tx.send(Command::Release(target)); }
-    s.owner = Some(id); s.extent = extent; s.decode = None; s.copy = None; s.processed = None; s.input = None; s.output_dirty = true; Ok(())
+    s.owner = Some(id); s.extent = extent; s.decode = None; s.copy = None; s.processed = None; s.input = None; s.upload = None; s.cpu_dirty = false; s.output_dirty = true; Ok(())
 });
 callback!(render_picture(ctx, id: u32, ids: *mut u32, n: i32) |d| {
     if d.vpp_contexts.contains_key(&id) { return vpp::render_picture(d, id, ids, n); }
@@ -1218,26 +1256,28 @@ fn prepare(f: &mut Frame, whole_frame: bool) -> R<backend::Picture> {
 /// Encodes the picture on a surface. A decoded surface (through its exported backing) and a client's
 /// imported buffer are read by the GPU in place; any other surface uses the planes the client uploaded.
 fn encode_picture(d: &mut Driver, id: u32) -> R {
-    let c = &d.enc_contexts[&id];
-    let target = c.target.ok_or(INVALID)?;
+    let c = d.enc_contexts.get_mut(&id).ok_or(INVALID)?;
+    let target = c.target.take().ok_or(INVALID)?;
     let coded = c.coded.ok_or(INVALID)?;
     let (w, h) = d.surface(target)?.extent;
+    let fourcc = d.surface(target)?.fourcc;
+    let c = d.enc_contexts.get_mut(&id).unwrap();
+    // Validate the complete client syntax before a backing copy or encoder submission.
+    c.cfg.width = c.cfg.width.min(w as i32);
+    c.cfg.height = c.cfg.height.min(h as i32);
+    c.prepare(fourcc)?;
     let frame = match d.gpu_view(target)? {
         Some((dma, ready)) => encode::Frame::Dma { key: target, dma, ready },
         None => encode::Frame::Cpu(d.surfaces.get_mut(&target).unwrap().input.take().ok_or(INVALID)?),
     };
     let c = d.enc_contexts.get_mut(&id).unwrap();
-    // VA sequence dimensions may be padded to coding-block boundaries; uploads
-    // retain the visible extent. Never ask RM to read beyond an input plane.
-    c.cfg.width = c.cfg.width.min(w as i32);
-    c.cfg.height = c.cfg.height.min(h as i32);
     let output = std::mem::take(&mut d.buffers.get_mut(&coded).ok_or(INVALID)?.bytes);
-    let (input, output) = c.encode(frame, output)?;
+    let (input, output, status) = c.encode(frame, output)?;
     if input.is_some() {
         d.surfaces.get_mut(&target).unwrap().input = input;
     }
     d.buffers.get_mut(&coded).unwrap().bytes = output;
-    Ok(())
+    status
 }
 // Queues the decode and returns; its outcome is reported by vaSyncSurface.
 callback!(end_picture(ctx, id: u32) |d| {
@@ -1261,16 +1301,20 @@ fn busy(d: &Driver, id: u32) -> bool {
     d.contexts.values().any(|c| c.frame.as_ref().is_some_and(|f| f.target == id))
         || d.enc_contexts.values().any(|c| c.target == Some(id))
         || d.vpp_contexts.values().any(|c| c.target == Some(id))
+        || d.buffers.values().any(|b| b.derived == Some(id) && (b.mapped || b.writing))
+}
+fn derived(d: &Driver, id: u32) -> bool {
+    d.buffers.values().any(|b| b.derived == Some(id))
 }
 callback_unlocked!(sync_surface(ctx, id: u32) |m| {
-    let pending = { let d = lock(m)?; let s = d.surface(id)?; if busy(&d, id) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); } s.pending() };
+    let pending = { let mut d = lock(m)?; d.surface(id)?; if busy(&d, id) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); } if d.surface(id)?.output.is_some() { vpp::upload_input(&mut d, id)?; } d.surface(id)?.pending() };
     for work in pending { work.wait()?; }
     Ok(())
 });
 // vaSyncSurface2: `timeout_ns` 0 only queries, u64::MAX waits as long as it takes; work still running when it
 // expires gives VA_STATUS_ERROR_TIMEDOUT.
 callback_unlocked!(sync_surface2(ctx, id: u32, timeout_ns: u64) |m| {
-    let pending = { let d = lock(m)?; let s = d.surface(id)?; if busy(&d, id) && timeout_ns == 0 { return Err(VA_STATUS_ERROR_TIMEDOUT as VAStatus); } s.pending() };
+    let pending = { let mut d = lock(m)?; d.surface(id)?; if busy(&d, id) { return Err(if timeout_ns == 0 { VA_STATUS_ERROR_TIMEDOUT as VAStatus } else { VA_STATUS_ERROR_SURFACE_BUSY as VAStatus }); } if d.surface(id)?.output.is_some() { vpp::upload_input(&mut d, id)?; } d.surface(id)?.pending() };
     let timeout = std::time::Duration::from_nanos(timeout_ns);
     let start = std::time::Instant::now();
     for work in pending {
@@ -1303,13 +1347,15 @@ fn image_format(fourcc: u32) -> VAImageFormat {
     };
     if Format::of_fourcc(fourcc).is_some_and(Format::rgb) {
         let alpha = matches!(fourcc, VA_FOURCC_BGRA | VA_FOURCC_ARGB | VA_FOURCC_RGBA);
-        let (r, b) = if RGB_RGBA.contains(&fourcc) { (0xff, 0xff_0000) } else { (0xff_0000, 0xff) };
+        let (r, g, b, a) = if RGB_ARGB.contains(&fourcc) { (0xff00, 0xff_0000, 0xff00_0000, 0xff) }
+            else if RGB_RGBA.contains(&fourcc) { (0xff, 0xff00, 0xff_0000, 0xff00_0000) }
+            else { (0xff_0000, 0xff00, 0xff, 0xff00_0000) };
         format.bits_per_pixel = 32;
         format.depth = if alpha { 32 } else { 24 };
         format.red_mask = r;
-        format.green_mask = 0xff00;
+        format.green_mask = g;
         format.blue_mask = b;
-        format.alpha_mask = if alpha { 0xff00_0000 } else { 0 };
+        format.alpha_mask = if alpha { a } else { 0 };
     }
     format
 }
@@ -1373,6 +1419,7 @@ fn allocate_image(d: &mut Driver, w: u32, h: u32, fourcc: u32) -> R<VAImage> {
             count: 1,
             bytes: Vec::new(),
             mapped: false,
+            writing: false,
             coded: None,
             derived: None,
         },
@@ -1384,39 +1431,32 @@ callback!(query_images(ctx, formats: *mut VAImageFormat, n: *mut i32) |_d| { enc
 callback!(create_image(ctx, format: *mut VAImageFormat, w: i32, h: i32, image: *mut VAImage) |d| {
     encode::create_image(d, format, w, h, image)
 });
-callback_unlocked!(derive_image(ctx, surface: u32, image: *mut VAImage) |m| {
+callback!(derive_image(ctx, surface: u32, image: *mut VAImage) |d| {
     if image.is_null() { return Err(INVALID); }
-    if let Some(value) = encode::derive_input_image(&mut *lock(m)?, surface)? { return out(image, value); }
-    let (w, h, fourcc, on_gpu) = { let d = lock(m)?; let s = d.surface(surface)?; (s.extent.0, s.extent.1, s.fourcc, s.processed.is_some() || s.import.is_some() || s.writable) };
-    if on_gpu {
-        let value = { let mut d = lock(m)?; let value = allocate_image(&mut d, w, h, fourcc)?; d.buffers.get_mut(&value.buf).unwrap().bytes = vec![0; value.data_size as usize]; value };
-        let result = vpp::readback(m, surface, nvrm::video::vpp::Rect { x: 0, y: 0, width: w, height: h }, value.buf);
-        if let Err(e) = result { let mut d = lock(m)?; d.images.remove(&value.image_id); d.buffers.remove(&value.buf); return Err(e); }
-        return out(image, value);
-    }
-    decoded(m, surface)?.wait()?;
-    let mut d = lock(m)?;
-    let value = allocate_image(&mut d, w, h, fourcc)?;
-    d.buffers.get_mut(&value.buf).unwrap().bytes = vec![0; value.data_size as usize];
-    let result = readback(&mut d, surface, backend::Rect { x: 0, y: 0, w, h }, value.buf);
-    if let Err(e) = result { d.images.remove(&value.image_id); d.buffers.remove(&value.buf); return Err(e); }
+    if busy(d, surface) || derived(d, surface) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); }
+    let value = encode::derive_input_image(d, surface)?.ok_or(VA_STATUS_ERROR_OPERATION_FAILED as VAStatus)?;
     out(image, value)
 });
 callback!(destroy_image(ctx, id: u32) |d| {
-    let image = d.images.get(&id).ok_or(VA_STATUS_ERROR_INVALID_IMAGE as VAStatus)?; if d.buffer(image.buf)?.mapped { return Err(INVALID); }
+    let image = d.images.get(&id).ok_or(VA_STATUS_ERROR_INVALID_IMAGE as VAStatus)?; let b = d.buffer(image.buf)?; if b.mapped || b.writing { return Err(INVALID); }
     let image = d.images.remove(&id).unwrap(); d.buffers.remove(&image.buf); Ok(())
 });
 callback_unlocked!(get_image(ctx, surface: u32, x: i32, y: i32, w: u32, h: u32, id: u32) |m| {
-    let (image, (cw, ch), fourcc) = { let d = lock(m)?; let s = d.surface(surface)?; (*d.images.get(&id).ok_or(VA_STATUS_ERROR_INVALID_IMAGE as VAStatus)?, s.extent, s.fourcc) };
+    let (image, (cw, ch), fourcc) = { let d = lock(m)?; let s = d.surface(surface)?; if busy(&d, surface) || derived(&d, surface) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); } (*d.images.get(&id).ok_or(VA_STATUS_ERROR_INVALID_IMAGE as VAStatus)?, s.extent, s.fourcc) };
     if x < 0 || y < 0 || x % 2 != 0 || y % 2 != 0 || w % 2 != 0 || h % 2 != 0 || w == 0 || h == 0 || image.width as u32 != w || image.height as u32 != h || (x as u32).checked_add(w).is_none_or(|v| v > cw) || (y as u32).checked_add(h).is_none_or(|v| v > ch) { return Err(INVALID); }
     // The copy engine converts neither depth nor chroma format: the image is the surface's own format.
     if image.format.fourcc != fourcc && !(fourcc == P010 && image.format.fourcc == P016) && !(fourcc == P012 && image.format.fourcc == P016) { return Err(VA_STATUS_ERROR_INVALID_IMAGE_FORMAT as VAStatus); }
-    if encode::get_input_image(&mut *lock(m)?, surface, (x as u32, y as u32, w, h), &image)? { return Ok(()); }
-    if { let d = lock(m)?; let s = d.surface(surface)?; s.processed.is_some() || s.import.is_some() || s.writable } {
-        return vpp::readback(m, surface, nvrm::video::vpp::Rect { x, y, width: w, height: h }, image.buf);
-    }
-    decoded(m, surface)?.wait()?;
-    readback(&mut lock(m)?, surface, backend::Rect { x: x as u32, y: y as u32, w, h }, image.buf)
+    image_write(&mut *lock(m)?, image.buf, true)?;
+    let result = (|| {
+        if encode::get_input_image(&mut *lock(m)?, surface, (x as u32, y as u32, w, h), &image)? { return Ok(()); }
+        if { let d = lock(m)?; let s = d.surface(surface)?; s.processed.is_some() || s.import.is_some() || s.writable } {
+            return vpp::readback(m, surface, nvrm::video::vpp::Rect { x, y, width: w, height: h }, image.buf);
+        }
+        decoded(m, surface)?.wait()?;
+        readback(&mut lock(m)?, surface, backend::Rect { x: x as u32, y: y as u32, w, h }, image.buf)
+    })();
+    image_write(&mut *lock(m)?, image.buf, false)?;
+    result
 });
 fn surface_attr(kind: VASurfaceAttribType, value: u32, settable: bool) -> VASurfaceAttrib {
     let mut attr: VASurfaceAttrib = Default::default();
@@ -1453,26 +1493,33 @@ callback!(export_surface(ctx, id: u32, mem_type: u32, flags: u32, descriptor: *m
     let composed = flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS != 0;
     let composed_format = format.composed_format();
     if composed && composed_format.is_none() { return Err(VA_STATUS_ERROR_INVALID_SURFACE as VAStatus); }
-    let readable_write = flags & VA_EXPORT_SURFACE_READ_WRITE == VA_EXPORT_SURFACE_READ_WRITE;
-    // READ_WRITE reads the current picture: a vaPutImage upload moves into the backing first.
-    if readable_write { vpp::upload_input(d, id)?; }
+    if busy(d, id) || flags & VA_EXPORT_SURFACE_WRITE_ONLY != 0 && derived(d, id) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); }
+    // Any export granting reads materializes the CPU picture without taking its authority.
+    if flags & VA_EXPORT_SURFACE_READ_ONLY != 0 { vpp::upload_input(d, id)?; }
     let export = d.export_output(id)?;
+    for work in d.surface(id)?.pending() { work.wait()?; }
     if flags & VA_EXPORT_SURFACE_WRITE_ONLY != 0 {
         let s = d.surfaces.get_mut(&id).unwrap();
         s.writable = true;
         s.input = None;
+        s.decode = None;
+        s.copy = None;
+        s.processed = None;
+        s.upload = None;
+        s.cpu_dirty = false;
+        s.output_dirty = false;
     }
     let s = d.surface(id)?;
     let planes = format.planes();
-    let mut desc: VADRMPRIMESurfaceDescriptor = zeroed(); desc.fourcc = format.descriptor_fourcc(); desc.width = s.extent.0; desc.height = s.extent.1; desc.num_objects = planes as u32;
-    for (i, fd) in export.fds.into_iter().enumerate() { desc.objects[i].fd = fd.into_raw_fd(); desc.objects[i].size = export.size; desc.objects[i].drm_format_modifier = export.modifier; }
+    let mut desc: VADRMPRIMESurfaceDescriptor = zeroed(); desc.fourcc = format.descriptor_fourcc(); desc.width = s.extent.0; desc.height = s.extent.1; desc.num_objects = 1;
+    desc.objects[0].fd = export.fd.into_raw_fd(); desc.objects[0].size = export.size; desc.objects[0].drm_format_modifier = export.modifier;
     if composed {
         desc.num_layers = 1; desc.layers[0].drm_format = composed_format.unwrap(); desc.layers[0].num_planes = planes as u32;
-        for i in 0..planes { desc.layers[0].object_index[i] = i as u32; desc.layers[0].offset[i] = export.offsets[i]; desc.layers[0].pitch[i] = export.pitches[i]; }
+        for i in 0..planes { desc.layers[0].object_index[i] = 0; desc.layers[0].offset[i] = export.offsets[i]; desc.layers[0].pitch[i] = export.pitches[i]; }
     } else {
         desc.num_layers = planes as u32;
         let layer_formats = format.layer_formats();
-        for i in 0..planes { desc.layers[i].drm_format = layer_formats[i]; desc.layers[i].num_planes = 1; desc.layers[i].object_index[0] = i as u32; desc.layers[i].offset[0] = export.offsets[i]; desc.layers[i].pitch[0] = export.pitches[i]; }
+        for i in 0..planes { desc.layers[i].drm_format = layer_formats[i]; desc.layers[i].num_planes = 1; desc.layers[i].object_index[0] = 0; desc.layers[i].offset[0] = export.offsets[i]; desc.layers[i].pitch[0] = export.pitches[i]; }
     } out(descriptor.cast(),desc)
 });
 // libva requires the legacy dispatch slots even when a feature is unsupported.

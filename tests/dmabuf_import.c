@@ -106,7 +106,7 @@ static void vk_upload(Vk *v,int n){
 static VASurfaceID import_surface(VADisplay d,Vk *v,int fd){
     VADRMPRIMESurfaceDescriptor desc={0};
     int bgra=!strcmp(fmt,"bgra");
-    desc.fourcc=bgra?VA_FOURCC_ARGB:!strcmp(fmt,"nv12")?VA_FOURCC_NV12:!strcmp(fmt,"444p")?VA_FOURCC_444P:!strcmp(fmt,"q416")?VA_FOURCC_Q416:VA_FOURCC_P010;
+    desc.fourcc=bgra?VA_FOURCC_BGRA:!strcmp(fmt,"nv12")?VA_FOURCC_NV12:!strcmp(fmt,"444p")?VA_FOURCC_444P:!strcmp(fmt,"q416")?VA_FOURCC_Q416:VA_FOURCC_P010;
     desc.width=w;desc.height=h;desc.num_objects=1;desc.objects[0].fd=fd;desc.objects[0].size=v->size;desc.objects[0].drm_format_modifier=v->mod;
     if(full()){ // one R8/R16 layer per plane: Q416 has no DRM fourcc
         desc.num_layers=3;for(int p=0;p<3;p++){desc.layers[p].drm_format=bpp()==2?DRM_FORMAT_R16:DRM_FORMAT_R8;desc.layers[p].num_planes=1;desc.layers[p].object_index[0]=0;desc.layers[p].offset[0]=v->off[p];desc.layers[p].pitch[0]=v->pitch[p];}

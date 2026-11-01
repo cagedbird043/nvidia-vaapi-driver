@@ -6,7 +6,7 @@
 //! A processed surface keeps its picture in its exported backing (or the client's imported
 //! buffer); export, encoding, read-back and further processing read it there.
 use crate::{
-    array, count, encode::Input, import::Dma, log, out, va, va::*, Completion, Destination, Driver, Format, Pending, FAILED, INVALID, NV12, P010, P012, P016, Q416, R, RGB_BGRA, RGB_RGBA, UNIMPL, YUV444P, ENC_MAX_DIM,
+    array, count, encode::Input, import::Dma, log, out, va, va::*, Completion, Destination, Driver, Format, Pending, FAILED, INVALID, NV12, P010, P012, P016, Q416, R, RGB_BGRA, RGB_RGBA, RGB_ARGB, UNIMPL, YUV444P, ENC_MAX_DIM,
 };
 use nvrm::video::vpp::{self as rm, Colour, Matrix, Operation, Processor, Rect};
 use std::{
@@ -106,6 +106,8 @@ fn pixels_of(format: Format, fourcc: u32) -> rm::Pixels {
         rm::Pixels::Rgb(rm::RgbOrder::Rgba)
     } else if RGB_BGRA.contains(&fourcc) {
         rm::Pixels::Rgb(rm::RgbOrder::Bgra)
+    } else if RGB_ARGB.contains(&fourcc) {
+        rm::Pixels::Rgb(rm::RgbOrder::Argb)
     } else {
         let bits = if fourcc == P016 { 16 } else { format.bit_depth };
         if format.chroma_444 { rm::Pixels::Yuv444 { bits } } else { rm::Pixels::Yuv420 { bits } }
@@ -380,7 +382,7 @@ pub(crate) fn buffer_shape(kind: VABufferType, size: u32) -> bool {
 
 pub(crate) fn begin_picture(d: &mut Driver, id: u32, target: u32) -> R {
     d.surface(target)?;
-    if crate::busy(d, target) {
+    if crate::busy(d, target) || crate::derived(d, target) {
         return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus);
     }
     let c = d.vpp_contexts.get_mut(&id).ok_or(VA_STATUS_ERROR_INVALID_CONTEXT as VAStatus)?;
@@ -442,11 +444,12 @@ pub(crate) fn end_picture(d: &mut Driver, id: u32) -> R {
     let c = d.vpp_contexts.get_mut(&id).ok_or(VA_STATUS_ERROR_INVALID_CONTEXT as VAStatus)?;
     let target = c.target.take().ok_or(INVALID)?;
     let p = c.pipeline.take().ok_or(INVALID)?;
+    if crate::busy(d, p.surface) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); }
     let s = d.surface(p.surface)?;
     let (sw, sh, sfourcc) = (s.extent.0, s.extent.1, s.fourcc);
     let t = d.surface(target)?;
     let (tw, th, tfourcc) = (t.extent.0, t.extent.1, t.fourcc);
-    let rgb = |fourcc: u32| Format::of_fourcc(fourcc).is_some_and(Format::rgb) || crate::import::Kind::of(fourcc).is_some_and(|k| matches!(k, crate::import::Kind::Bgra | crate::import::Kind::Rgba));
+    let rgb = |fourcc: u32| Format::of_fourcc(fourcc).is_some_and(Format::rgb) || crate::import::Kind::of(fourcc).is_some_and(|k| matches!(k, crate::import::Kind::Bgra | crate::import::Kind::Rgba | crate::import::Kind::Argb));
     let (src_colour, dst_colour) = resolve(&p.input, rgb(sfourcc), sh, &p.output, rgb(tfourcc), th)?;
     log::debug!(
         "VideoProc {} -> {target}: standards {} -> {}, range {} -> {}, colour {src_colour:?} -> {dst_colour:?}",
@@ -482,15 +485,20 @@ pub(crate) fn end_picture(d: &mut Driver, id: u32) -> R {
     t.decode = None;
     t.copy = None;
     t.input = None;
+    t.upload = None;
+    t.cpu_dirty = false;
     t.output_dirty = false;
     Ok(())
 }
 
-/// Copies the CPU picture of `id` into its exported backing and waits for it, so an export that
-/// grants read access shows it. Surfaces whose picture is already on the GPU are left alone.
+/// Queues a CPU picture mirror into the stable backing without changing picture authority.
+/// The caller waits on `Surface::pending` at its own export or sync boundary.
 pub(crate) fn upload_input(d: &mut Driver, id: u32) -> R {
     let s = d.surface(id)?;
     if s.import.is_some() || s.decode.is_some() || s.processed.is_some() || s.writable {
+        return Ok(());
+    }
+    if !s.cpu_dirty {
         return Ok(());
     }
     let Some(input) = s.input.as_ref() else { return Ok(()) };
@@ -508,11 +516,9 @@ pub(crate) fn upload_input(d: &mut Driver, id: u32) -> R {
     let op = Operation { src_rect: full, dst_rect: full, src_colour: colour, dst_colour: colour, background: 0 };
     let (dst, wait) = d.target_view(id)?;
     let done = d.vpp_worker()?.process(Source::Host(copy, w, h), dst, id, op, wait);
-    done.wait()?;
     let s = d.surfaces.get_mut(&id).unwrap();
-    s.processed = Some(done);
-    s.input = None;
-    s.output_dirty = false;
+    s.upload = Some(done);
+    s.cpu_dirty = false;
     Ok(())
 }
 

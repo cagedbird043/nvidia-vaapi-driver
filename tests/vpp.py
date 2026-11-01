@@ -37,7 +37,7 @@ LEFT, CENTER = 0x4 | 0x2, 0x8 | 0x2  # VA_CHROMA_SITING_HORIZONTAL_* | VERTICAL_
 FORMATS = {
     "NV12": (8, 1, "420"), "P010": (10, 2, "420"), "P012": (12, 2, "420"),
     "444P": (8, 1, "444"), "Q416": (10, 2, "444"),
-    "BGRA": (8, 4, "rgb"), "BGRX": (8, 4, "rgb"), "ARGB": (8, 4, "rgb"), "RGBA": (8, 4, "rgb"), "RGBX": (8, 4, "rgb"),
+    "BGRA": (8, 4, "rgb"), "BGRX": (8, 4, "rgb"), "ARGB": (8, 4, "rgb"), "XRGB": (8, 4, "rgb"), "RGBA": (8, 4, "rgb"), "RGBX": (8, 4, "rgb"),
 }
 
 
@@ -70,14 +70,14 @@ def flat_yuv(fourcc, w, h, yuv):
 
 def flat_rgb(fourcc, w, h, rgb, alpha=255):
     r, g, b = rgb
-    px = bytes([r, g, b, alpha]) if fourcc.startswith("RGB") else bytes([b, g, r, alpha])
+    px = bytes([alpha, r, g, b]) if fourcc in ("ARGB", "XRGB") else bytes([r, g, b, alpha]) if fourcc.startswith("RGB") else bytes([b, g, r, alpha])
     return px * (w * h)
 
 
 def rgb_at(fourcc, raw, w, x, y):
     i = (y * w + x) * 4
     p = raw[i:i + 4]
-    return (p[0], p[1], p[2], p[3]) if fourcc.startswith("RGB") else (p[2], p[1], p[0], p[3])
+    return (p[1], p[2], p[3], p[0]) if fourcc in ("ARGB", "XRGB") else (p[0], p[1], p[2], p[3]) if fourcc.startswith("RGB") else (p[2], p[1], p[0], p[3])
 
 
 def yuv_at(fourcc, raw, w, h, x, y):

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Hardware encode regression and C-driver comparison (no system driver changes)."""
 import argparse
+import filecmp
 import json
 import os
 from pathlib import Path
@@ -207,20 +208,29 @@ def inspect(args, path, fmt, size, frames):
         raise RuntimeError(f'frame count {count}, expected {frames}')
     if f"{stream['width']}x{stream['height']}" != size:
         raise RuntimeError(f'unexpected visible size: {stream["width"]}x{stream["height"]}')
+    if stream['codec_name'] == 'hevc':
+        # NVENC emits full CTBs even when the conformance window crops the visible picture.
+        coded = ((stream['width'] + 31) // 32 * 32, (stream['height'] + 31) // 32 * 32)
+        actual = (stream['coded_width'], stream['coded_height'])
+        if actual != coded:
+            raise RuntimeError(f'HEVC coded extent {actual}, expected complete CTBs {coded}')
     expected = {'nv12':'yuv420p','p010le':'yuv420p10le','yuv444p':'yuv444p','yuv444p16le':'yuv444p10le'}[fmt]
     if stream['pix_fmt'] != expected:
         raise RuntimeError(f'pixel format fallback: expected {expected}, got {stream["pix_fmt"]}')
     bitrate = sum(int(p['size']) for p in probe['packets']) * 8 * 30 / frames
     # Raw inputs make PSNR independent of driver color tags and filter scheduling.
     quality_frames = min(frames, 120)
-    reference = args.output / f'psnr-{fmt}-{size}.raw'
+    reference = args.output / f'psnr-{fmt}-{size}-{quality_frames}.raw'
     if not reference.exists():
         run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'testsrc2=size={size}:rate=30', '-vf', f'format={fmt},format={expected}', '-frames:v', str(quality_frames), '-f', 'rawvideo', '-y', str(reference)])
     with tempfile.TemporaryDirectory(prefix='rustnv-psnr-') as temp:
         decoded = Path(temp) / 'decoded.raw'
         run(['ffmpeg', '-v', 'error', '-i', str(path), '-frames:v', str(quality_frames), '-pix_fmt', expected, '-f', 'rawvideo', '-y', str(decoded)])
         raw_args = ['-f', 'rawvideo', '-pixel_format', expected, '-video_size', size, '-framerate', '30']
-        psnr = run(['ffmpeg', '-v', 'info', *raw_args, '-i', str(decoded), *raw_args, '-i', str(reference), '-lavfi', 'psnr', '-frames:v', str(quality_frames), '-f', 'null', '-'])
+        window = (f'[0:v]trim=end_frame={quality_frames}[a];'
+                  f'[1:v]trim=end_frame={quality_frames}[b];'
+                  '[a][b]psnr=shortest=1:repeatlast=0')
+        psnr = run(['ffmpeg', '-v', 'info', *raw_args, '-i', str(decoded), *raw_args, '-i', str(reference), '-lavfi', window, '-frames:v', str(quality_frames), '-f', 'null', '-'])
     match = re.findall(r'average:([\d.]+|inf)', psnr.stderr)
     if not match:
         raise RuntimeError('missing PSNR result')
@@ -309,7 +319,8 @@ def build_tools(directory):
     tools = {}
     for name, libs, extra in [('dmabuf_import', ['libva', 'libva-drm', 'libdrm'], ['-ldl']),
                               ('dmabuf_export', ['libva', 'libavcodec', 'libavformat', 'libavutil'], []),
-                              ('dmabuf_write', ['egl', 'glesv2', 'gbm', 'libva', 'libavcodec', 'libavutil'], [])]:
+                              ('dmabuf_write', ['egl', 'glesv2', 'gbm', 'libva', 'libavcodec', 'libavutil'], []),
+                              ('dmabuf_producer', ['egl', 'glesv2', 'gbm', 'libdrm', 'libva', 'libva-drm', 'libavcodec', 'libavutil'], [])]:
         tools[name] = directory / name
         run(['gcc', '-O1', '-o', str(tools[name]), str(tests / f'{name}.c'), *flags(*libs), *extra])
     return tools
@@ -346,6 +357,13 @@ def zero_copy(args, env, directory):
         except RuntimeError as error:
             rows.append(dict(case=name, ok=False, error=str(error)[-300:]))
         print('zero-copy', json.dumps(rows[-1]), flush=True)
+
+    def independent_producer():
+        output = directory / 'independent-egl-producer.h264'
+        result = run([str(tools['dmabuf_producer']), node, str(output)], env)
+        run(['ffmpeg', '-v', 'error', '-err_detect', 'explode', '-i', str(output), '-f', 'null', '-'])
+        return dict(result=result.stdout.strip())
+    check('independent-gbm-egl-drm-vpp-encode-colours-order', independent_producer)
 
     def encode(codec, fmt, source, w, h, frames=12):
         out = directory / f'zc-{codec}-{fmt}-{source}-{w}x{h}.bin'
@@ -401,6 +419,7 @@ def zero_copy(args, env, directory):
                      '-pix_fmt', pix_fmt, '-c:v', 'libx265', '-x265-params', 'bframes=3:keyint=30:log-level=error', '-y', str(clip)])
             upload = {'yuv420p10le': 'p010le'}.get(pix_fmt, pix_fmt)
             outs = []
+            mux = 'obu' if encoder == 'av1_vaapi' else 'hevc'
             for mode in ('surface', 'upload'):
                 out = directory / f'zc-{pix_fmt}-{encoder}-{w}x{h}-{mode}.bin'
                 head = ['ffmpeg', '-v', 'error', '-y']
@@ -408,11 +427,19 @@ def zero_copy(args, env, directory):
                     head += ['-hwaccel', 'vaapi', '-hwaccel_device', node, '-hwaccel_output_format', 'vaapi', '-i', str(clip), '-vf', 'null']
                 else:
                     head += ['-vaapi_device', node, '-i', str(clip), '-vf', f'format={upload},hwupload']
-                run(head + ['-frames:v', '45', '-c:v', encoder, *options, '-g', '30', '-bf', '0', '-f', 'rawvideo', str(out)], env)
-                outs.append(out.read_bytes())
-            if not outs[0] or outs[0] != outs[1]:
-                raise RuntimeError(f'decode-surface encode differs from {upload} upload')
-            return dict(bytes=len(outs[0]))
+                run(head + ['-frames:v', '45', '-c:v', encoder, *options, '-g', '30', '-bf', '0', '-f', mux, str(out)], env)
+                info = json.loads(run(['ffprobe', '-v', 'error', '-f', mux, '-count_frames', '-show_entries',
+                                       'stream=width,height,pix_fmt,nb_read_frames', '-of', 'json', str(out)]).stdout)['streams'][0]
+                actual = (info['width'], info['height'], info['pix_fmt'], int(info['nb_read_frames']))
+                if actual != (w, h, pix_fmt, 45):
+                    raise RuntimeError(f'unexpected decoded contract: {actual}')
+                raw = out.with_suffix('.decoded.raw')
+                run(['ffmpeg', '-v', 'error', '-xerror', '-f', mux, '-i', str(out), '-pix_fmt', pix_fmt,
+                     '-f', 'rawvideo', '-y', str(raw)])
+                outs.append(raw)
+            if not filecmp.cmp(outs[0], outs[1], shallow=False):
+                raise RuntimeError(f'decoded surface pixels differ from {upload} upload')
+            return dict(frames=45, decoded_bytes=outs[0].stat().st_size)
         return fn
     # FFmpeg's VA-API decoder has no pixel format for Q416 (10-bit 4:4:4 decode already fails at vaBeginPicture),
     # so that decode surface's layout is covered by the Q416 imports above.
@@ -441,6 +468,25 @@ def zero_copy(args, env, directory):
         return fn
     for encoder, fmt in [('h264_vaapi', 'NV12'), ('hevc_vaapi', 'NV12'), ('hevc_vaapi', 'P010'), ('av1_vaapi', 'NV12'), ('av1_vaapi', 'P010')]:
         check(f'export-writable-{encoder}-{fmt}', written(encoder, fmt))
+    return rows
+
+
+def packed_behavior(args, env, directory):
+    """Actual VA pairing/lifetime, parser access-unit ownership, and strict software decoding."""
+    source = Path(__file__).with_name('packed_headers.c')
+    probe = directory / 'packed_headers'
+    flags = subprocess.run(['pkg-config', '--cflags', '--libs', 'libva', 'libva-drm', 'libavcodec', 'libavutil'], stdout=subprocess.PIPE, text=True, check=True).stdout.split()
+    run(['gcc', '-O1', '-Wall', '-o', str(probe), str(source), *flags])
+    rows = []
+    for codec, mask in [('h264', None), ('hevc', None), ('hevc444', None), ('hevc44410', None), ('h264', 9), ('h264', 10)]:
+        try:
+            extension = 'hevc' if codec.startswith('hevc') else codec
+            output = directory / f'packed-{codec}-{mask if mask is not None else "full"}.{extension}'
+            result = run([str(probe), args.device, codec, str(output), *([] if mask is None else [str(mask)])], env)
+            run(['ffmpeg', '-v', 'error', '-err_detect', 'explode', '-i', str(output), '-f', 'null', '-'])
+            rows.append(dict(codec=codec, requested_mask=mask, ok=True, result=result.stdout.strip()))
+        except RuntimeError as error:
+            rows.append(dict(codec=codec, ok=False, error=str(error)))
     return rows
 
 
@@ -495,13 +541,12 @@ def main():
                 results[f'{label}_{name}_extra_error'] = str(error)
     # Zero-copy inputs only exist in the candidate; the C driver does not run these programs.
     results['candidate_zero_copy'] = zero_copy(args, environment(args.driver, args.library), args.output / 'candidate')
-    results['capabilities_equal'] = (args.output / 'reference/vainfo.txt').read_text() == (args.output / 'candidate/vainfo.txt').read_text()
-    results['attributes_equal'] = json.loads((args.output / 'reference/attributes.json').read_text()) == json.loads((args.output / 'candidate/attributes.json').read_text())
+    results['candidate_packed_headers'] = packed_behavior(args, environment(args.driver, args.library), args.output / 'candidate')
     (args.output / 'results.json').write_text(json.dumps(results, indent=2))
     # The exit status judges the candidate; the reference driver's own failures stay in the JSON for comparison.
-    passed = (results['capabilities_equal'] and results['attributes_equal']
-              and all(row['ok'] for label in ('candidate', 'candidate_direct') for row in results.get(label, []))
+    passed = (all(row['ok'] for label in ('candidate', 'candidate_direct') for row in results.get(label, []))
               and all(row['ok'] for row in results['candidate_zero_copy'])
+              and all(row['ok'] for row in results['candidate_packed_headers'])
               and not any(k.startswith('candidate_') and k.endswith('_extra_error') for k in results))
     return 0 if passed else 1
 

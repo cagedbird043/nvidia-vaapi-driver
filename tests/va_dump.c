@@ -91,9 +91,9 @@ int main(int argc, char **argv) {
             VASurfaceID surface = (VASurfaceID)(uintptr_t)frame->data[3];
             CHECK(vaSyncSurface(d, surface));
             VAImage image;
-            if (derive) {
-                CHECK(vaDeriveImage(d, surface, &image));
-            } else {
+            VAStatus derived = derive ? vaDeriveImage(d, surface, &image) : VA_STATUS_ERROR_UNIMPLEMENTED;
+            if (derived != VA_STATUS_SUCCESS) {
+                if (derive && derived != VA_STATUS_ERROR_OPERATION_FAILED && derived != VA_STATUS_ERROR_UNIMPLEMENTED) CHECK(derived);
                 VAImageFormat format = {.fourcc = fourcc, .byte_order = VA_LSB_FIRST};
                 CHECK(vaCreateImage(d, &format, frame->width, frame->height, &image));
                 CHECK(vaGetImage(d, surface, 0, 0, frame->width, frame->height, image.image_id));

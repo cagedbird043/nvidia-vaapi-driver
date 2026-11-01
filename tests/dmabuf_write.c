@@ -181,7 +181,7 @@ int main(int argc, char **argv) {
             (char *)&desc.layers[0].drm_format, (char *)&desc.layers[1].drm_format,
             (unsigned long long)desc.objects[0].drm_format_modifier);
     GLuint targets[2] = {import_layer(egl, &desc, 0, desc.width, desc.height),
-                         import_layer(egl, &desc, 1, desc.width / 2, desc.height / 2)};
+                         import_layer(egl, &desc, 1, (desc.width + 1) / 2, (desc.height + 1) / 2)};
     for (uint32_t i = 0; i < desc.num_objects; i++) close(desc.objects[i].fd);
 
     GLuint program = glCreateProgram();
@@ -211,7 +211,7 @@ int main(int argc, char **argv) {
             glUniform4f(value, yuv[0] * scale, 0, 0, 1);
             glDrawArrays(GL_TRIANGLES, 0, 3);
             glBindFramebuffer(GL_FRAMEBUFFER, targets[1]);
-            glViewport(0, 0, desc.width / 2, desc.height / 2);
+            glViewport(0, 0, (desc.width + 1) / 2, (desc.height + 1) / 2);
             glUniform4f(value, yuv[1] * scale, yuv[2] * scale, 0, 1);
             glDrawArrays(GL_TRIANGLES, 0, 3);
             glFlush();

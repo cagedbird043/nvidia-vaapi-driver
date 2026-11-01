@@ -81,6 +81,7 @@ impl Parameters {
                     high_precision_offsets: flag(v, 6), persistent_rice_adaptation: flag(v, 7), cabac_bypass_alignment: flag(v, 8),
                 }
             }),
+            encoder: Default::default(),
         };
         let pps = ps::Pps {
             id: 0, sps_id: 0, dependent_slice_segments_enabled: flag(h, 5), output_flag_present: flag(h, 4),
