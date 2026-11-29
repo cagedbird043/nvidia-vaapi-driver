@@ -137,7 +137,7 @@ dependencies = [
 [[package]]
 name = "nv-bionic-native"
 version = "0.1.0"
-source = "git+https://github.com/cagedbird043/nvrm?rev=50e7c8372ed126ea75f478c0739628636976930f#50e7c8372ed126ea75f478c0739628636976930f"
+source = "git+https://github.com/cagedbird043/nvrm?rev=94bc8c9045afa2523b7af0b4959ea4f1f6de09a6#94bc8c9045afa2523b7af0b4959ea4f1f6de09a6"
 dependencies = [
  "ash",
 ]
@@ -207,7 +207,7 @@ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustnv-vaapi"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "bindgen",
  "nv-bionic-native",

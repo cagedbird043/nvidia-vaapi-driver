@@ -1,6 +1,6 @@
 [package]
 name = "rustnv-vaapi"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2021"
 publish = false
 build = "build.rs"
@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # Local development overrides this with a path [patch] in .cargo/config.toml (not committed).
-nvrm = { package = "nv-bionic-native", git = "https://github.com/cagedbird043/nvrm", rev = "50e7c8372ed126ea75f478c0739628636976930f", default-features = false }
+nvrm = { package = "nv-bionic-native", git = "https://github.com/cagedbird043/nvrm", rev = "94bc8c9045afa2523b7af0b4959ea4f1f6de09a6", default-features = false }
 
 [build-dependencies]
 bindgen = "0.72"
