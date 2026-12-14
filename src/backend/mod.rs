@@ -113,12 +113,38 @@ impl Export {
     }
 }
 
-/// Plane geometry of the block-linear backing for a `format` surface of `width` x `height`:
-/// (pitch, plane offsets, size). Luma first; 4:2:0 formats continue with one CbCr plane, 4:4:4
-/// formats with separate Cb and Cr planes; RGB has its one plane. Planes start at multiples of
-/// 64 rows.
-fn backing_layout(width: u32, height: u32, format: Format) -> (u32, [u32; 3], usize) {
+const PLANE_ALIGN: usize = 1 << 16;
+
+/// NVIDIA Vulkan reserves the rounded sum of tiled NV12 plane sizes, then maps
+/// each plane separately at 64 KiB granularity. Pick the smallest advertised
+/// block height (8 << h rows) for which both mappings fit that reservation.
+fn nv12_layout(pitch: u32, height: u32) -> Option<(u32, usize, u64)> {
+    let uv_rows = height.div_ceil(2);
+    // FFmpeg may export 2160 visible rows from a 2176-row surface. A block
+    // of at least 32 rows keeps the same UV offset in both views.
+    let first = if height.is_multiple_of(32) { 2 } else { 1 };
+    (first..=5u32)
+        // The importer can reduce the block height for a short UV plane.
+        .take_while(|&h| uv_rows > (4 << h))
+        .find_map(|h| {
+            let bytes = |rows: u32| pitch as usize * rows.next_multiple_of(8 << h) as usize;
+            let (y, uv) = (bytes(height), bytes(uv_rows));
+            let offset = y.next_multiple_of(PLANE_ALIGN);
+            let size = offset + uv.next_multiple_of(PLANE_ALIGN);
+            (size == (y + uv).next_multiple_of(PLANE_ALIGN))
+                .then_some((offset as u32, size, BLOCK_LINEAR | u64::from(h)))
+        })
+}
+
+/// Pitch, plane offsets, allocation size and DRM modifier of one block-linear backing.
+fn backing_layout(width: u32, height: u32, format: Format) -> (u32, [u32; 3], usize, u64) {
     let layout = SurfaceLayout::new(width, height, format.bytes_per_sample());
+    if format == Format::NV12 {
+        // Keep the original layout when independent mappings cannot fit.
+        if let Some((offset, size, modifier)) = nv12_layout(layout.pitch, height) {
+            return (layout.pitch, [0, offset, 0], size, modifier);
+        }
+    }
     let plane = layout.chroma_offset as u32;
     let offsets = [0, plane, if format.chroma_444 { 2 * plane } else { 0 }];
     let size = if format.chroma_444 {
@@ -128,7 +154,7 @@ fn backing_layout(width: u32, height: u32, format: Format) -> (u32, [u32; 3], us
     } else {
         layout.size
     };
-    (layout.pitch, offsets, size.next_multiple_of(1 << 16))
+    (layout.pitch, offsets, size.next_multiple_of(PLANE_ALIGN), BLOCK_LINEAR)
 }
 
 struct OutputBacking {
@@ -136,6 +162,7 @@ struct OutputBacking {
     pitch: u32,
     offsets: [u32; 3],
     size: u32,
+    modifier: u64,
     width: u32,
     height: u32,
     format: Format,
@@ -170,11 +197,11 @@ impl OutputPool {
                 return Err("cannot change the dimensions or format of an existing surface backing".into());
             }
         } else {
-            let (pitch, offsets, size) = backing_layout(width, height, format);
+            let (pitch, offsets, size, modifier) = backing_layout(width, height, format);
             let allocation = self.allocator.allocate_zeroed(size).map_err(|e| e.to_string())?;
             self.surfaces.insert(
                 id,
-                OutputBacking { allocation, pitch, offsets, size: size as u32, width, height, format },
+                OutputBacking { allocation, pitch, offsets, size: size as u32, modifier, width, height, format },
             );
         }
         let backing = &self.surfaces[&id];
@@ -183,7 +210,7 @@ impl OutputPool {
             pitches: [backing.pitch; 3],
             offsets: backing.offsets,
             size: backing.size,
-            modifier: BLOCK_LINEAR,
+            modifier: backing.modifier,
         })
     }
 
@@ -214,7 +241,7 @@ impl Decoder {
         format: Format,
     ) -> Result<Self, String> {
         let dev = video::VideoDevice::open_on(Some(pci)).map_err(|e| e.to_string())?;
-        // This exact DRM modifier describes the verified pre-Blackwell block-linear layout.
+        // These DRM modifiers describe the verified pre-Blackwell block-linear layout.
         if !matches!(dev.info.nvdec_class, 0xc4b0 | 0xc7b0 | 0xc9b0) {
             return Err(
                 "VA export requires verified Turing/Ampere/Ada block-linear layout".into(),
@@ -445,4 +472,25 @@ pub fn wait_fence(fence: &OwnedFd) -> Result<(), String> {
             _ => return Err(format!("poll on copy fence: {}", std::io::Error::last_os_error())),
         }
     }
+}
+
+#[test]
+fn nv12_plane_mappings_fit_visible_image() {
+    for (width, height, visible, h) in [
+        (1920, 1080, 1080u32, 1u32), (3840, 2160, 2160, 1), (3840, 2176, 2160, 2),
+        (1280, 720, 720, 3), (2560, 1440, 1440, 3), (2560, 1600, 1600, 4), (1366, 768, 768, 5),
+    ] {
+        let (pitch, offsets, size, modifier) = backing_layout(width, height, Format::NV12);
+        assert_eq!(modifier, BLOCK_LINEAR | u64::from(h), "{width}x{height}");
+        let bytes = |rows: u32| pitch as usize * rows.next_multiple_of(8 << h) as usize;
+        let (y, uv) = (bytes(visible), bytes(visible.div_ceil(2)));
+        assert_eq!(offsets[1] as usize, y.next_multiple_of(PLANE_ALIGN));
+        assert_eq!(size, offsets[1] as usize + uv.next_multiple_of(PLANE_ALIGN));
+        assert_eq!(size, (y + uv).next_multiple_of(PLANE_ALIGN));
+    }
+}
+
+#[test]
+fn small_nv12_keeps_the_original_layout_when_no_blocks_fit() {
+    assert_eq!(backing_layout(2, 2, Format::NV12), (64, [0, 4096, 0], 65536, BLOCK_LINEAR));
 }
