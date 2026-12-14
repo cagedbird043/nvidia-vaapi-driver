@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define CHECK(call) do { VAStatus status_ = (call); if (status_) { fprintf(stderr, "%s: %s\n", #call, vaErrorStr(status_)); exit(1); } } while (0)
@@ -157,9 +158,28 @@ int main(int argc, char **argv) {
                         desc.num_objects, desc.num_layers, (unsigned long long)desc.objects[0].drm_format_modifier);
             int planes = full ? 3 : 2;
             if ((int)desc.num_layers != planes) { fprintf(stderr, "expected %d layers, got %u\n", planes, desc.num_layers); return 1; }
-            if (desc.num_objects != 1) { fprintf(stderr, "one allocation must export one distinct object\n"); return 1; }
-            for (int plane = 0; plane < planes; plane++) if (desc.layers[plane].object_index[0] != 0) return 1;
+            if ((int)desc.num_objects != planes) { fprintf(stderr, "expected one dma-buf per decoded layer\n"); return 1; }
+            // mpv imports each layer as a separate Vulkan texture. Re-exporting the same
+            // surface as a composed image must still refer to the original allocations.
+            VADRMPRIMESurfaceDescriptor again;
+            int composed = fourcc != VA_FOURCC_Q416;
+            unsigned layers = composed ? VA_EXPORT_SURFACE_COMPOSED_LAYERS : VA_EXPORT_SURFACE_SEPARATE_LAYERS;
+            CHECK(vaExportSurfaceHandle(d, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY | layers, &again));
+            if (again.num_objects != desc.num_objects || again.num_layers != (composed ? 1 : desc.num_layers)) return 1;
+            struct stat original[3];
             for (int plane = 0; plane < planes; plane++) {
+                int l = composed ? 0 : plane, p = composed ? plane : 0;
+                struct stat *a = &original[plane], b;
+                if (desc.layers[plane].num_planes != 1 || desc.layers[plane].object_index[0] != (unsigned)plane || desc.layers[plane].offset[0] ||
+                    again.layers[l].num_planes != (composed ? desc.num_layers : 1) || again.layers[l].object_index[p] != (unsigned)plane ||
+                    again.layers[l].offset[p] || again.layers[l].pitch[p] != desc.layers[plane].pitch[0] ||
+                    fstat(desc.objects[plane].fd, a) || fstat(again.objects[plane].fd, &b) || a->st_dev != b.st_dev || a->st_ino != b.st_ino) {
+                    fprintf(stderr, "frame %d plane %d needs a stable zero-offset object\n", frames, plane); return 1;
+                }
+                for (int j = 0; j < plane; j++) if (a->st_dev == original[j].st_dev && a->st_ino == original[j].st_ino) {
+                    fprintf(stderr, "frame %d planes %d and %d alias\n", frames, j, plane); return 1;
+                }
+                close(again.objects[plane].fd);
                 int channels = plane == 1 && !full ? 2 : 1;
                 int pw = plane == 0 || full ? w : w / 2, ph = plane == 0 || full ? h : h / 2;
                 unsigned char *got = malloc((size_t)pw * ph * channels * bytes);

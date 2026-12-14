@@ -335,7 +335,7 @@ struct Destination(*mut u8, usize);
 unsafe impl Send for Destination {}
 enum Command {
     Decode(backend::Picture, Pending),
-    Copy(u32, backend::Export, Pending),
+    Copy(u32, Arc<backend::Export>, Pending),
     Readback(u32, backend::Rect, Destination, mpsc::Sender<Result<(), String>>),
     Release(u32),
     /// A waiter needs the decode of this target settled.
@@ -487,7 +487,7 @@ impl Drop for Worker {
     }
 }
 enum OutputCommand {
-    Export(u32, u32, u32, Format, mpsc::Sender<Result<backend::Export, String>>),
+    Export(u32, u32, u32, Format, bool, mpsc::Sender<Result<backend::Export, String>>),
     Release(u32),
     Quit,
 }
@@ -516,8 +516,8 @@ impl OutputWorker {
                 };
                 while let Ok(command) = rx.recv() {
                     match command {
-                        OutputCommand::Export(id, w, h, format, reply) => {
-                            let _ = reply.send(pool.export(id, w, h, format));
+                        OutputCommand::Export(id, w, h, format, separate, reply) => {
+                            let _ = reply.send(pool.export(id, w, h, format, separate));
                         }
                         OutputCommand::Release(id) => pool.release(id),
                         OutputCommand::Quit => break,
@@ -539,10 +539,10 @@ impl OutputWorker {
             }
         }
     }
-    fn export(&self, id: u32, w: u32, h: u32, format: Format) -> R<backend::Export> {
+    fn export(&self, id: u32, w: u32, h: u32, format: Format, separate: bool) -> R<backend::Export> {
         let (tx, rx) = mpsc::channel();
         self.tx
-            .send(OutputCommand::Export(id, w, h, format, tx))
+            .send(OutputCommand::Export(id, w, h, format, separate, tx))
             .map_err(|_| FAILED)?;
         gpu(rx.recv().map_err(|_| FAILED)?)
     }
@@ -578,7 +578,7 @@ struct Surface {
     /// Latest queued decode (None until the first EndPicture), and the copy into `output` after it.
     decode: Option<Arc<Completion>>,
     copy: Option<Arc<Completion>>,
-    output: Option<backend::Export>,
+    output: Option<Arc<backend::Export>>,
     output_dirty: bool,
     /// CPU picture -> stable backing mirror, independent of picture authority.
     cpu_dirty: bool,
@@ -691,17 +691,21 @@ impl Driver {
     }
     /// Allocates the decode surface's stable exported backing on first use and queues the copy of
     /// the latest decode into it.
-    fn ensure_output(&mut self, id: u32) -> R {
+    fn ensure_output(&mut self, id: u32, separate_layers: bool) -> R {
         let s = self.surface(id)?;
         if s.output.is_none() {
+            // mpv imports decoded layers as individual Vulkan images. On NVIDIA a
+            // nonzero chroma offset can sample luma instead. Pre-exported pools
+            // also request separate layers but may bind only the first fd for NV12.
+            let separate = separate_layers && s.decode.is_some();
             let (w, h) = (s.width, s.height);
             let format = Format::of_fourcc(s.fourcc).ok_or(FAILED)?;
             if self.output_worker.is_none() {
                 self.output_worker = Some(OutputWorker::new(self.pci)?);
             }
-            let output = self.output_worker.as_ref().unwrap().export(id, w, h, format)?;
+            let output = self.output_worker.as_ref().unwrap().export(id, w, h, format, separate)?;
             let s = self.surfaces.get_mut(&id).unwrap();
-            s.output = Some(output);
+            s.output = Some(Arc::new(output));
             s.output_dirty = s.decode.is_some();
         }
         self.update_output(id)
@@ -718,17 +722,13 @@ impl Driver {
         let Some(output) = s.output.as_ref() else {
             return Ok(());
         };
-        let output = gpu(output.try_clone())?;
+        let output = Arc::clone(output);
         let worker = s.worker.as_ref().ok_or(FAILED)?;
         let copy = worker.queue(|done| Command::Copy(id, output, done));
         let result = copy.wait();
         s.copy = Some(copy);
         s.output_dirty = false;
         result
-    }
-    fn export_output(&mut self, id: u32) -> R<backend::Export> {
-        self.ensure_output(id)?;
-        gpu(self.surface(id)?.output.as_ref().ok_or(FAILED)?.try_clone())
     }
     fn vpp_supported(&mut self) -> bool {
         let pci = self.pci;
@@ -750,7 +750,7 @@ impl Driver {
         let s = self.surfaces.get_mut(&id).ok_or(VA_STATUS_ERROR_INVALID_SURFACE as VAStatus)?;
         if s.backing.is_none() {
             let o = s.output.as_ref().ok_or(FAILED)?;
-            let dma = import::Dma::from_backing(s.fourcc, &o.fd, o.size, o.modifier, o.pitches[0], o.offsets, s.width, s.height)?;
+            let dma = import::Dma::from_backing(s.fourcc, o, s.width, s.height)?;
             s.backing = Some(Arc::new(dma));
         }
         Ok(s.backing.clone().unwrap())
@@ -766,7 +766,7 @@ impl Driver {
         if s.decode.is_none() && s.processed.is_none() && !s.writable {
             return Ok(None);
         }
-        self.ensure_output(id)?;
+        self.ensure_output(id, false)?;
         let dma = self.backing(id)?;
         Ok(Some((dma, self.surface(id)?.pending())))
     }
@@ -776,7 +776,7 @@ impl Driver {
         if let Some(dma) = &s.import {
             return Ok((dma.clone(), s.pending()));
         }
-        self.ensure_output(id)?;
+        self.ensure_output(id, false)?;
         let dma = self.backing(id)?;
         Ok((dma, self.surface(id)?.pending()))
     }
@@ -1496,7 +1496,9 @@ callback!(export_surface(ctx, id: u32, mem_type: u32, flags: u32, descriptor: *m
     if busy(d, id) || flags & VA_EXPORT_SURFACE_WRITE_ONLY != 0 && derived(d, id) { return Err(VA_STATUS_ERROR_SURFACE_BUSY as VAStatus); }
     // Any export granting reads materializes the CPU picture without taking its authority.
     if flags & VA_EXPORT_SURFACE_READ_ONLY != 0 { vpp::upload_input(d, id)?; }
-    let export = d.export_output(id)?;
+    d.ensure_output(id, flags == (VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS))?;
+    let export = d.surface(id)?.output.as_ref().ok_or(FAILED)?.clone();
+    let fds = export.duplicate_fds().map_err(|_| FAILED)?;
     for work in d.surface(id)?.pending() { work.wait()?; }
     if flags & VA_EXPORT_SURFACE_WRITE_ONLY != 0 {
         let s = d.surfaces.get_mut(&id).unwrap();
@@ -1511,16 +1513,27 @@ callback!(export_surface(ctx, id: u32, mem_type: u32, flags: u32, descriptor: *m
     }
     let s = d.surface(id)?;
     let planes = format.planes();
-    let mut desc: VADRMPRIMESurfaceDescriptor = zeroed(); desc.fourcc = format.descriptor_fourcc(); desc.width = s.extent.0; desc.height = s.extent.1; desc.num_objects = 1;
-    desc.objects[0].fd = export.fd.into_raw_fd(); desc.objects[0].size = export.size; desc.objects[0].drm_format_modifier = export.modifier;
-    if composed {
-        desc.num_layers = 1; desc.layers[0].drm_format = composed_format.unwrap(); desc.layers[0].num_planes = planes as u32;
-        for i in 0..planes { desc.layers[0].object_index[i] = 0; desc.layers[0].offset[i] = export.offsets[i]; desc.layers[0].pitch[i] = export.pitches[i]; }
-    } else {
-        desc.num_layers = planes as u32;
-        let layer_formats = format.layer_formats();
-        for i in 0..planes { desc.layers[i].drm_format = layer_formats[i]; desc.layers[i].num_planes = 1; desc.layers[i].object_index[0] = 0; desc.layers[i].offset[0] = export.offsets[i]; desc.layers[i].pitch[0] = export.pitches[i]; }
-    } out(descriptor.cast(),desc)
+    let mut desc = VADRMPRIMESurfaceDescriptor {
+        fourcc: format.descriptor_fourcc(), width: s.extent.0, height: s.extent.1,
+        num_objects: fds.len() as u32, num_layers: if composed { 1 } else { planes as u32 },
+        ..Default::default()
+    };
+    let layer_formats = format.layer_formats();
+    for (i, &drm_format) in layer_formats.iter().enumerate().take(planes) {
+        let (l, p) = if composed { (0, i) } else { (i, 0) };
+        let layer = &mut desc.layers[l];
+        layer.drm_format = if composed { composed_format.unwrap() } else { drm_format };
+        layer.num_planes = if composed { planes as u32 } else { 1 };
+        layer.object_index[p] = export.object_index(i) as u32;
+        layer.offset[p] = export.offsets[i];
+        layer.pitch[p] = export.pitches[i];
+    }
+    for (i, fd) in fds.into_iter().enumerate() {
+        desc.objects[i].fd = fd.into_raw_fd();
+        desc.objects[i].size = export.objects[i].size;
+        desc.objects[i].drm_format_modifier = export.modifier;
+    }
+    out(descriptor.cast(), desc)
 });
 // libva requires the legacy dispatch slots even when a feature is unsupported.
 // Keep these typed: incompatible function-pointer casts are undefined behavior.

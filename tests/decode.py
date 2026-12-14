@@ -2,7 +2,8 @@
 """在真实 NVIDIA GPU 上逐帧比较 VA-API 与软件解码：参考帧、裁剪、多切片/分块、隐藏帧及尾帧。
 
 10/12 位与 4:4:4 的样片经 va_dump（libavcodec VA-API 解码，显式GetImage与derive失败后的GetImage读回路径，不做像素格式转换）
-读出，与 ffmpeg 软解同一像素格式的结果逐字节比较，并把 vaExportSurfaceHandle 导出的各层经 EGL 导入读回，与 vaGetImage 比较；8 位 4:2:0 直接用 ffmpeg hwdownload。
+读出，与 ffmpeg 软解同一像素格式的结果逐字节比较。8 位 4:2:0 直接用 ffmpeg hwdownload。
+以上格式均检查解码后分层导出的对象和偏移，并把各层经 EGL 导入读回，与 vaGetImage 比较。
 --c-driver 把同样的样片再交给系统安装的 C 版驱动，只列结果，失败不影响退出码。
 
 MPEG-2/MPEG-4 的 8 位 4:2:0 样片不要求与软解逐字节一致（IDCT 与 B-VOP 直接模式的实现不同）：MPEG-2 与 C 版驱动输出逐字节比较
@@ -219,7 +220,7 @@ def high_aligned(raw, bits):
     return shifted.tobytes()
 
 
-def compare_dump(ffmpeg, dump, clip, fourcc, pix_fmt, device, env, hardware_env, count, egl_probe, hint=()):
+def compare_dump(ffmpeg, dump, clip, fourcc, pix_fmt, device, env, hardware_env, count, hint=()):
     """比较显式GetImage和derive/GetImage回退路径的逐字节平面输出，返回错误文字或 None。"""
     # P010/P012 are FFmpeg pixel formats (samples already in the high bits); Q416 has none, so the
     # planar 4:4:4 decode is shifted up the way the engine writes it.
@@ -241,22 +242,21 @@ def compare_dump(ffmpeg, dump, clip, fourcc, pix_fmt, device, env, hardware_env,
             frame = len(reference) // count
             index = next(i for i in range(len(data)) if data[i] != reference[i])
             return f"{mode}: first difference at frame {index // frame} byte {index % frame}"
-    if egl_probe:
-        # The exported dma-buf layers imported into EGL read back as vaGetImage returns them.
-        result = subprocess.run([egl_probe, device, clip, fourcc], env=hardware_env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
-        if result.returncode:
-            return f"EGL import: {(result.stdout + result.stderr).strip().splitlines()[-1:]}"
     return None
 
 
 def decode_case(ffmpeg, dump, clip, fourcc, pix_fmt, device, env, hardware_env, count, egl_probe=None, shim=None):
     """8 位 4:2:0 经 ffmpeg hwdownload；其余格式经 va_dump。返回错误文字或 None。"""
+    if egl_probe:
+        result = subprocess.run([egl_probe, device, clip, fourcc or "NV12"], env=hardware_env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode:
+            return f"EGL import: {result.stdout.strip().splitlines()[-2:]}"
     if fourcc is not None:
-        error = compare_dump(ffmpeg, dump, clip, fourcc, pix_fmt, device, env, hardware_env, count, egl_probe)
+        error = compare_dump(ffmpeg, dump, clip, fourcc, pix_fmt, device, env, hardware_env, count)
         if error is None and fourcc == "P010" and clip.endswith(("av1-10.mkv", "vp9-p2-10.mkv")) and shim:
             # Chrome's call order: the config asks for RTFormat YUV420, the surfaces are 10-bit.
-            error = compare_dump(ffmpeg, dump, clip, fourcc, pix_fmt, device, env, dict(hardware_env, LD_PRELOAD=shim), count, None)
+            error = compare_dump(ffmpeg, dump, clip, fourcc, pix_fmt, device, env, dict(hardware_env, LD_PRELOAD=shim), count)
             error = error and f"RTFormat YUV420 config with 10-bit surfaces: {error}"
         return error
     reference = frames(run(ffmpeg + ["-i", clip, "-pix_fmt", "nv12", "-f", "framemd5", "-"], env))
