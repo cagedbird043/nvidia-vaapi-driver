@@ -338,25 +338,38 @@ def ffmpeg_cases(device, env, tmp, clip):
         results.append((name, None if value >= floor else f"PSNR {component} {value:.2f} < {floor}"))
         print(f"  {name}: PSNR {component} {value:.2f}")
 
-    natural = clip if clip and Path(clip).exists() else source("testsrc2.mp4", ["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-frames:v", "60", "-c:v", "libx264", "-crf", "16"])
+    has_clip = bool(clip and Path(clip).is_file())
+    natural = clip if has_clip else source("testsrc2.mp4", ["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30", "-frames:v", "60", "-c:v", "libx264", "-crf", "16"])
     center = "setparams=chroma_location=center,"
-    compare("1080p -> 1440p (upscale) = swscale", natural, center + "scale_vaapi=w=2560:h=1440,hwdownload,format=nv12", "scale=2560:1440:flags=bilinear", 2560, 1440, "nv12", EXACT)
+    # swscale honours the decoder's left-sited H.264 metadata unless both paths override it.
+    compare("1080p -> 1440p (upscale) = swscale", natural, center + "scale_vaapi=w=2560:h=1440,hwdownload,format=nv12", center + "scale=2560:1440:flags=bilinear", 2560, 1440, "nv12", EXACT)
     compare("1080p NV12 -> BGRA = swscale", natural, center + "scale_vaapi=format=bgra:out_range=full,hwdownload,format=bgra",
-            "scale=in_color_matrix=bt709:in_range=tv:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int+full_chroma_inp,format=bgra", 1920, 1080, "bgra", EXACT, 30)
-    compare("1080p NV12 -> P010 = swscale", natural, "scale_vaapi=format=p010,hwdownload,format=p010le", "scale=flags=bilinear+accurate_rnd", 1920, 1080, "p010le", EXACT)
-    compare("1080p -> 720p (Y)", natural, center + "scale_vaapi=w=1280:h=720,hwdownload,format=nv12", "scale=1280:720:flags=bilinear", 1280, 720, "nv12", DOWNSCALE_FLOOR, component="y")
-    compare("1080p -> 360p", natural, center + "scale_vaapi=w=640:h=360,hwdownload,format=nv12", "scale=640:360:flags=bilinear", 640, 360, "nv12", 33.0)
+            center + "scale=in_color_matrix=bt709:in_range=tv:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int+full_chroma_inp,format=bgra", 1920, 1080, "bgra", EXACT, 30)
+    compare("1080p NV12 -> P010 = swscale", natural, center + "scale_vaapi=format=p010,hwdownload,format=p010le", center + "scale=flags=bilinear+accurate_rnd", 1920, 1080, "p010le", EXACT)
+    compare("1080p -> 720p (Y)", natural, center + "scale_vaapi=w=1280:h=720,hwdownload,format=nv12", center + "scale=1280:720:flags=bilinear", 1280, 720, "nv12", DOWNSCALE_FLOOR, component="y")
+
+    def downscale_three(name, upload=False):
+        # At exactly 3:1 each bilinear sample lands on the middle texel of a 3x3 block.
+        # swscale's wider low-pass filter is a separate quality comparison on natural footage.
+        path = "format=nv12," + center + "hwupload," if upload else center
+        vf = path + "scale_vaapi=w=640:h=360,hwdownload,format=nv12"
+        args = (30, up) if upload else (60, hw)
+        compare(name + " (sample centres)", natural, vf, center + "scale=640:360:flags=neighbor", 640, 360, "nv12", EXACT, *args)
+        if has_clip:
+            compare(name, natural, vf, center + "scale=640:360:flags=bilinear", 640, 360, "nv12", 33.0, *args)
+
+    downscale_three("1080p -> 360p")
     four_k = source("src4k.mp4", ["-i", natural, "-frames:v", "30", "-vf", "scale=3840:2160", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16"])
-    compare("4K -> 1080p", four_k, center + "scale_vaapi=w=1920:h=1080,hwdownload,format=nv12", "scale=1920:1080:flags=bilinear", 1920, 1080, "nv12", 33.0, 30)
+    compare("4K -> 1080p", four_k, center + "scale_vaapi=w=1920:h=1080,hwdownload,format=nv12", center + "scale=1920:1080:flags=bilinear", 1920, 1080, "nv12", 33.0, 30)
     ten = source("src10.mp4", ["-i", natural, "-frames:v", "30", "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-preset", "ultrafast", "-x265-params", "log-level=error"])
-    compare("HEVC 10-bit P010 -> 720p NV12", ten, center + "scale_vaapi=w=1280:h=720:format=nv12,hwdownload,format=nv12", "scale=1280:720:flags=bilinear", 1280, 720, "nv12", 40.0, 30)
+    compare("HEVC 10-bit P010 -> 720p NV12", ten, center + "scale_vaapi=w=1280:h=720:format=nv12,hwdownload,format=nv12", center + "scale=1280:720:flags=bilinear", 1280, 720, "nv12", 40.0, 30)
     full = source("src444.mp4", ["-i", natural, "-frames:v", "30", "-c:v", "libx265", "-pix_fmt", "yuv444p", "-preset", "ultrafast", "-x265-params", "log-level=error"])
-    compare("HEVC 4:4:4 -> NV12", full, center + "scale_vaapi=format=nv12,hwdownload,format=nv12", "scale=flags=bilinear+accurate_rnd", 1920, 1080, "nv12", 40.0, 30)
-    compare("CPU upload NV12 -> 360p", natural, "format=nv12," + center + "hwupload,scale_vaapi=w=640:h=360,hwdownload,format=nv12", "scale=640:360:flags=bilinear", 640, 360, "nv12", 33.0, 30, up)
+    compare("HEVC 4:4:4 -> NV12", full, center + "scale_vaapi=format=nv12,hwdownload,format=nv12", center + "scale=flags=bilinear+accurate_rnd", 1920, 1080, "nv12", 40.0, 30)
+    downscale_three("CPU upload NV12 -> 360p", upload=True)
     compare("CPU upload BGRA -> NV12", natural, "format=bgra,hwupload,scale_vaapi=format=nv12:out_color_matrix=bt709:out_range=limited,hwdownload,format=nv12",
             "format=bgra,scale=out_color_matrix=bt709:out_range=tv:flags=bilinear+accurate_rnd,format=nv12", 1920, 1080, "nv12", 40.0, 30, up)
     compare("1080p -> RGBA 720p", natural, center + "scale_vaapi=w=1280:h=720:format=rgba:out_range=full,hwdownload,format=rgba",
-            "scale=1280:720:in_color_matrix=bt709:in_range=tv:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int+full_chroma_inp,format=rgba", 1280, 720, "rgba", 35.0, 30)
+            center + "scale=1280:720:in_color_matrix=bt709:in_range=tv:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int+full_chroma_inp,format=rgba", 1280, 720, "rgba", 35.0, 30)
 
     # 缩放后的 surface 直接进编码器。
     out = tmp / "enc.mp4"
