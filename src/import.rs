@@ -211,14 +211,16 @@ impl Dma {
         let modifiers = vec![DRM_FORMAT_MOD_LINEAR; buffers];
         Self::new(ext.pixel_format, ext.width, ext.height, fds, modifiers, planes, None)
     }
-    /// A decode surface's exported backing: one dma-buf holding luma then the chroma planes at
-    /// `offsets[1]` (CbCr) for 4:2:0, or `offsets[1]` (Cb) and `offsets[2]` (Cr) for 4:4:4.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_backing(fourcc: u32, fd: &OwnedFd, size: u32, modifier: u64, pitch: u32, offsets: [u32; 3], width: u32, height: u32) -> R<Self> {
+    /// Use the same plane-to-object mapping as the surface's PRIME descriptor.
+    pub fn from_backing(fourcc: u32, output: &crate::backend::Export, width: u32, height: u32) -> R<Self> {
         let kind = Kind::of(fourcc).ok_or(INVALID)?;
-        let planes = offsets[..kind.planes()].iter().map(|&offset| Plane { object: 0, offset, pitch }).collect();
-        let objects = vec![fd.try_clone().map_err(|_| FAILED)?];
-        let dma = Self { fourcc, kind, width, height, objects, sizes: vec![size], modifiers: vec![modifier], planes };
+        let planes = (0..kind.planes()).map(|p| Plane {
+            object: output.object_index(p), offset: output.offsets[p], pitch: output.pitches[p],
+        }).collect();
+        let objects = output.duplicate_fds().map_err(|_| FAILED)?;
+        let sizes = output.objects.iter().map(|o| o.size).collect();
+        let modifiers = vec![output.modifier; objects.len()];
+        let dma = Self { fourcc, kind, width, height, objects, sizes, modifiers, planes };
         dma.validate()?;
         Ok(dma)
     }

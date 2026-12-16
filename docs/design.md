@@ -26,6 +26,8 @@ CPU picture 是画面权威时，READ_ONLY 导出维护独立 dirty/completion �
 
 导出返回前等待本次物化的局部工作并传播错误，支持消费者先 SyncSurface、后 Export 的时序。每个真实 allocation 只声明一个 object，各 plane 通过 object_index/offset/pitch 引用它；导入复制 fd 所有权，并按真实对象身份合并 alias、校验声明与实际 extent。
 
+已解码的画面首次分配 backing 时，若请求 `READ_ONLY | SEPARATE_LAYERS`，驱动为每个平面分配独立的 dma-buf，偏移均为零。这样 mpv 通过 Vulkan 将色度层单独导入为纹理时，可以避开 NVIDIA 在非零偏移处误读亮度数据的问题。解码前预导出、首次组合导出和 CPU 上传沿用共享对象，兼容只绑定首个 fd 的整图导入。后续更改导出标志只改变层描述，已导出的对象和布局保持不变。
+
 NVIDIA 分层 chroma 导出采用 `RG88/RG32` 的既有 EGL ABI，实际存储仍是 U、V 交错；这不是跨厂商的通用 DRM 通道约定。普通导出和 import/re-export 使用同一映射，标准 `GR88/GR32` 输入也被接受。COMPOSED 保持真实 NV12/P010/P016 等整体格式。
 
 CPU derived image 的 map/unmap 与 surface 共享存储；映射或 image 引用存活时，冲突操作返回 busy。GPU/block-linear surface 不提供伪共享的 derived 副本，读回使用 GetImage。VA ARGB/XRGB 按 A/X,R,G,B 字节映射为 DRM BA24/BX24，GetImage 与同格式 VPP 保持实际颜色和有效 alpha。
