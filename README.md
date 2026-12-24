@@ -21,7 +21,7 @@
 
 - 目标：Turing 及更新架构的 NVIDIA GPU，使用 **nvidia-open** 内核模块（专有模块不在测试范围）。
 - 实机验证范围是 RTX 4060 Laptop（Ada）和 x86_64 glibc；下面的旧性能数据使用 nvidia-open `615.78.08`。
-- `0.2.9` 可用 `nvrm-abi-data` 加载经双 ABI 测量的精确版本，包括 `620.85.02`。更新后重启使用驱动的应用。
+- `0.2.10` 按实际可用的 NVDEC/NVENC 实例选择引擎，修正 H.264、HEVC 和 AV1 初始码率控制。`nvrm-abi-data` 20261224 新增 `580.196.11`、`595.112.13`、`621.73.07` 的双 ABI 映射。更新后重启使用驱动的应用。
 - `0.2.8` 新增 NVIDIA `620.73.04` 的精确 RM ABI，保留既有版本检查。不要求升级 NVIDIA 驱动。
 - RM 按 NVIDIA 驱动版本精确匹配内核 ABI，不认识的版本会拒绝运行，所以支持的驱动版本取决于所用 nvrm 版本。
 - 0.2.4 支持可写导出（`WRITE_ONLY` / `READ_WRITE`），Sunshine 的 VA-API 编码可用；0.2.5 修正 `vaPutImage` 覆盖解码画面后仍读到旧画面、只有上传画面时 `vaGetImage` 失败；nvrm 仍钉选 `5fcba81`。
@@ -177,7 +177,7 @@ Maximum decode size: H.264 / VP8 4096, MPEG-2 4080, MPEG-4 / VC-1 2048, HEVC / V
 
 - Target: Turing and newer GPUs with the **nvidia-open** kernel modules (the proprietary modules are not tested).
 - Hardware validation is limited to RTX 4060 Laptop (Ada) and x86_64 glibc. The historical performance measurements below used nvidia-open `615.78.08`.
-- `0.2.9` reads exact, dual-ABI verified releases including `620.85.02` from `nvrm-abi-data`. Restart applications using the driver after updating.
+- `0.2.10` selects available NVDEC/NVENC instances and fixes initial rate control for H.264, HEVC and AV1. `nvrm-abi-data` 20261224 adds dual-ABI mappings for `580.196.11`, `595.112.13` and `621.73.07`. Restart applications using the driver after updating.
 - `0.2.8` adds the exact RM ABI for NVIDIA `620.73.04`. Existing version checks are unchanged; upgrading NVIDIA is not required.
 - RM matches the kernel ABI to the exact NVIDIA driver version and refuses unknown versions, so the supported driver versions depend on the nvrm revision in use.
 - Version 0.2.4 adds writable exports (`WRITE_ONLY` / `READ_WRITE`), which Sunshine's VA-API encoder needs; 0.2.5 fixes readers seeing the stale decoded picture after `vaPutImage`, and `vaGetImage` failing on a surface that only holds an upload; nvrm stays pinned at `5fcba81`.
