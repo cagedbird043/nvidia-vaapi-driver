@@ -465,6 +465,14 @@ impl Session {
                             self.misc_qp = true;
                         }
                     }
+                    VAEncMiscParameterTypeHRD if self.cfg.codec == ENC_H264 && self.cfg.rc_mode != 0 => {
+                        let hrd: VAEncMiscParameterHRD = record(b)?;
+                        if hrd.initial_buffer_fullness > hrd.buffer_size || hrd.buffer_size > (i32::MAX / 16) as u32 {
+                            return Err(INVALID);
+                        }
+                        self.cfg.vbv_bits = hrd.buffer_size as i32;
+                        self.cfg.initial_cpb_bits = (hrd.buffer_size != 0).then_some(hrd.initial_buffer_fullness);
+                    }
                     VAEncMiscParameterTypeFrameRate => {
                         let f: VAEncMiscParameterFrameRate = record(b)?;
                         let n = f.framerate & 65535;
@@ -527,6 +535,27 @@ impl Session {
         let _ = self.tx.send(Message::Forget(surface));
     }
 }
+
+#[test]
+fn h264_hrd_rejects_invalid_budgets_without_changing_the_previous_request() {
+    let mut session = Session::new(VAProfileH264High, VA_RC_CBR, 0, [0; 4], 640, 360).unwrap();
+    session.begin(1).unwrap();
+    let hrd = |initial: u32, size: u32| {
+        let mut bytes = VAEncMiscParameterTypeHRD.to_ne_bytes().to_vec();
+        bytes.extend(initial.to_ne_bytes());
+        bytes.extend(size.to_ne_bytes());
+        bytes.resize(size_of::<VAEncMiscParameterBuffer>() + size_of::<VAEncMiscParameterHRD>(), 0);
+        bytes
+    };
+    session.render(VAEncMiscParameterBufferType, &hrd(0, 8_000_000)).unwrap();
+    for invalid in [hrd(9, 8), hrd(1, 0), hrd(1, 1 << 27)] {
+        assert_eq!(session.render(VAEncMiscParameterBufferType, &invalid), Err(INVALID));
+    }
+    assert_eq!((session.cfg.vbv_bits, session.cfg.initial_cpb_bits), (8_000_000, Some(0)));
+    session.render(VAEncMiscParameterBufferType, &hrd(0, 0)).unwrap();
+    assert_eq!((session.cfg.vbv_bits, session.cfg.initial_cpb_bits), (0, None));
+}
+
 /// CPU-side upload of planes the client wrote through `vaPutImage` or a derived image.
 fn upload(e: &mut Encoder, i: &Input, chroma: &mut Vec<u8>) -> R {
     let y = &i.bytes[i.offsets[0]..];

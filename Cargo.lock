@@ -185,7 +185,7 @@ dependencies = [
 [[package]]
 name = "nv-bionic-native"
 version = "0.1.0"
-source = "git+https://github.com/cagedbird043/nvrm?rev=349c9b5959b4c1227dab12c734dd69a7c2fd876d#349c9b5959b4c1227dab12c734dd69a7c2fd876d"
+source = "git+https://github.com/cagedbird043/nvrm?rev=1943b3332777362e31cac4da9d2c3c13647e53b3#1943b3332777362e31cac4da9d2c3c13647e53b3"
 dependencies = [
  "ash",
  "sha2",
