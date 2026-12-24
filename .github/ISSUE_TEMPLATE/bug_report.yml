@@ -1,0 +1,28 @@
+name: VA-API bug report
+description: Report a driver loading, decode, encode, video processing or buffer sharing problem.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For questions or ideas, open a blank issue. Reports are public.
+        Remove credentials, personal details and identifiers. Report suspected vulnerabilities privately, not here.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Give the driver package version or commit, GPU, exact NVIDIA kernel module version, libva version and client name/version. Note any driver overrides.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps, expected result and actual result
+      description: Include the shortest command or app steps. For video, give codec, profile, bit depth and resolution if known. Prefer a synthetic or public sample. Mention the last working version if known.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Short redacted excerpt (optional)
+      description: Paste the relevant vainfo entry or first client error. Remove private URLs and file names. Do not upload personal media.
+      render: text
