@@ -144,42 +144,23 @@ int main(int argc, char **argv) {
             VASurfaceID surface = (VASurfaceID)(uintptr_t)frame->data[3];
             int w = frame->width, h = frame->height;
             CHECK(vaSyncSurface(d, surface));
-            VADRMPRIMESurfaceDescriptor desc;
-            CHECK(vaExportSurfaceHandle(d, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &desc));
-            CHECK(vaSyncSurface(d, surface));
             VAImage image;
             VAImageFormat format = {.fourcc = fourcc, .byte_order = VA_LSB_FIRST};
             CHECK(vaCreateImage(d, &format, w, h, &image));
             CHECK(vaGetImage(d, surface, 0, 0, w, h, image.image_id));
             unsigned char *base;
             CHECK(vaMapBuffer(d, image.buf, (void **)&base));
+            VADRMPRIMESurfaceDescriptor desc;
+            CHECK(vaExportSurfaceHandle(d, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &desc));
             if (frames == 0)
                 fprintf(stderr, "descriptor fourcc %.4s %ux%u objects %u layers %u modifier %#llx\n", (char *)&desc.fourcc, desc.width, desc.height,
                         desc.num_objects, desc.num_layers, (unsigned long long)desc.objects[0].drm_format_modifier);
             int planes = full ? 3 : 2;
             if ((int)desc.num_layers != planes) { fprintf(stderr, "expected %d layers, got %u\n", planes, desc.num_layers); return 1; }
             if ((int)desc.num_objects != planes) { fprintf(stderr, "expected one dma-buf per decoded layer\n"); return 1; }
-            // mpv imports each layer as a separate Vulkan texture. Re-exporting the same
-            // surface as a composed image must still refer to the original allocations.
-            VADRMPRIMESurfaceDescriptor again;
-            int composed = fourcc != VA_FOURCC_Q416;
-            unsigned layers = composed ? VA_EXPORT_SURFACE_COMPOSED_LAYERS : VA_EXPORT_SURFACE_SEPARATE_LAYERS;
-            CHECK(vaExportSurfaceHandle(d, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY | layers, &again));
-            if (again.num_objects != desc.num_objects || again.num_layers != (composed ? 1 : desc.num_layers)) return 1;
-            struct stat original[3];
+            // Observe the first export before any further VA synchronization or re-export.
             for (int plane = 0; plane < planes; plane++) {
-                int l = composed ? 0 : plane, p = composed ? plane : 0;
-                struct stat *a = &original[plane], b;
-                if (desc.layers[plane].num_planes != 1 || desc.layers[plane].object_index[0] != (unsigned)plane || desc.layers[plane].offset[0] ||
-                    again.layers[l].num_planes != (composed ? desc.num_layers : 1) || again.layers[l].object_index[p] != (unsigned)plane ||
-                    again.layers[l].offset[p] || again.layers[l].pitch[p] != desc.layers[plane].pitch[0] ||
-                    fstat(desc.objects[plane].fd, a) || fstat(again.objects[plane].fd, &b) || a->st_dev != b.st_dev || a->st_ino != b.st_ino) {
-                    fprintf(stderr, "frame %d plane %d needs a stable zero-offset object\n", frames, plane); return 1;
-                }
-                for (int j = 0; j < plane; j++) if (a->st_dev == original[j].st_dev && a->st_ino == original[j].st_ino) {
-                    fprintf(stderr, "frame %d planes %d and %d alias\n", frames, j, plane); return 1;
-                }
-                close(again.objects[plane].fd);
+                if (desc.layers[plane].num_planes != 1 || desc.layers[plane].object_index[0] != (unsigned)plane || desc.layers[plane].offset[0]) return 1;
                 int channels = plane == 1 && !full ? 2 : 1;
                 int pw = plane == 0 || full ? w : w / 2, ph = plane == 0 || full ? h : h / 2;
                 unsigned char *got = malloc((size_t)pw * ph * channels * bytes);
@@ -191,6 +172,27 @@ int main(int argc, char **argv) {
                         break;
                     }
                 free(got);
+            }
+            // mpv imports each layer as a separate Vulkan texture. Re-exporting the same
+            // surface as a composed image must still refer to the original allocations.
+            VADRMPRIMESurfaceDescriptor again;
+            int composed = fourcc != VA_FOURCC_Q416;
+            unsigned layers = composed ? VA_EXPORT_SURFACE_COMPOSED_LAYERS : VA_EXPORT_SURFACE_SEPARATE_LAYERS;
+            CHECK(vaExportSurfaceHandle(d, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY | layers, &again));
+            if (again.num_objects != desc.num_objects || again.num_layers != (composed ? 1 : desc.num_layers)) return 1;
+            struct stat original[3];
+            for (int plane = 0; plane < planes; plane++) {
+                int l = composed ? 0 : plane, p = composed ? plane : 0;
+                struct stat *a = &original[plane], b;
+                if (again.layers[l].num_planes != (composed ? desc.num_layers : 1) || again.layers[l].object_index[p] != (unsigned)plane ||
+                    again.layers[l].offset[p] || again.layers[l].pitch[p] != desc.layers[plane].pitch[0] ||
+                    fstat(desc.objects[plane].fd, a) || fstat(again.objects[plane].fd, &b) || a->st_dev != b.st_dev || a->st_ino != b.st_ino) {
+                    fprintf(stderr, "frame %d plane %d needs a stable zero-offset object\n", frames, plane); return 1;
+                }
+                for (int j = 0; j < plane; j++) if (a->st_dev == original[j].st_dev && a->st_ino == original[j].st_ino) {
+                    fprintf(stderr, "frame %d planes %d and %d alias\n", frames, j, plane); return 1;
+                }
+                close(again.objects[plane].fd);
             }
             if (!full) {
                 VADRMPRIMESurfaceDescriptor standard=desc;

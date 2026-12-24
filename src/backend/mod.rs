@@ -335,9 +335,7 @@ impl Decoder {
             .pictures
             .get(&target)
             .ok_or("surface has not been decoded")?;
-        for object in &output.objects {
-            wait_users(&object.fd)?;
-        }
+        wait_users(output.objects.iter().map(|object| &object.fd))?;
         let mut fds = [-1; 3];
         for (p, fd) in fds.iter_mut().enumerate().take(self.format.planes()) {
             *fd = output.objects[output.object_index(p)].fd.as_raw_fd();
@@ -452,13 +450,22 @@ fn dmabuf_sync_file(buf: &OwnedFd, access: u32) -> Result<Option<OwnedFd>, Strin
     // SAFETY: the kernel returned a new sync_file fd that we now own.
     Ok((arg.fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(arg.fd) }))
 }
-/// Waits for the writers fenced on `buf` (another device or API that rendered into it).
-pub fn wait_writers(buf: &OwnedFd) -> Result<(), String> {
-    dmabuf_sync_file(buf, DMA_BUF_SYNC_READ)?.map_or(Ok(()), |f| wait_fence(&f))
+pub fn wait_writers<'a>(buffers: impl IntoIterator<Item = &'a OwnedFd>) -> Result<(), String> {
+    wait_objects(buffers, DMA_BUF_SYNC_READ)
 }
-/// Waits for every reader and writer fenced on `buf`, before writing into it.
-pub fn wait_users(buf: &OwnedFd) -> Result<(), String> {
-    dmabuf_sync_file(buf, DMA_BUF_SYNC_WRITE)?.map_or(Ok(()), |f| wait_fence(&f))
+pub fn wait_users<'a>(buffers: impl IntoIterator<Item = &'a OwnedFd>) -> Result<(), String> {
+    wait_objects(buffers, DMA_BUF_SYNC_WRITE)
+}
+
+// A multi-object surface has one wait budget, not one per plane.
+fn wait_objects<'a>(buffers: impl IntoIterator<Item = &'a OwnedFd>, access: u32) -> Result<(), String> {
+    let deadline = fence_deadline();
+    for buf in buffers {
+        if let Some(fence) = dmabuf_sync_file(buf, access)? {
+            wait_until(&fence, deadline)?;
+        }
+    }
+    Ok(())
 }
 
 extern "C" {
@@ -474,14 +481,21 @@ struct PollFd {
 
 /// Waits until the sync_file `fence` signals, at most 5 s.
 pub fn wait_fence(fence: &OwnedFd) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    wait_until(fence, fence_deadline())
+}
+
+fn fence_deadline() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(5)
+}
+
+fn wait_until(fence: &OwnedFd, deadline: std::time::Instant) -> Result<(), String> {
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let mut p = PollFd { fd: fence.as_raw_fd(), events: 1, revents: 0 }; // POLLIN
         // SAFETY: one valid pollfd.
         match unsafe { libc_poll(&mut p, 1, left.as_millis() as i32) } {
-            1 if p.revents & (8 | 32) != 0 => return Err(format!("fence poll failed: {:#x}", p.revents)), // POLLERR | POLLNVAL
-            1 => return Ok(()),
+            1 if p.revents == 1 => return Ok(()),
+            1 => return Err(format!("fence poll failed: {:#x}", p.revents)),
             0 => return Err("copy fence timed out".into()),
             _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => continue,
             _ => return Err(format!("poll on copy fence: {}", std::io::Error::last_os_error())),
